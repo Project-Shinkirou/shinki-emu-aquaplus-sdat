@@ -1,4 +1,6 @@
-# AQUAPLUS SDAT — Windows sample audit
+# shinki-emu-aquaplus-sdat — Windows sample audit
+
+Manager family: `aquaplus-sdat`. Plugin: `shinki.emu.aquaplus-sdat`.
 
 ## Samples
 
@@ -129,6 +131,20 @@ Public references: [Steam script patch, ENG path](https://github.com/JuicyStando
 |---|---|---|---|
 | WA-INDEX | `cargo run --example audit -- <Script.sdat>` | Exact end of every record and archive name lookup | 1,106 scripts, 52 tags, 169,796 records |
 | WA-TEX | `cargo run --release --example textures -- <Data> <locale>` | Width × height × 4 bytes | 16 textures |
-| WA-RUN | `examples/prologue.json`, clocked `nullaudiodevice` | Title → menu → new game → dialogue | Pending package comparison |
+| WA-RUN | `examples/prologue.json`, clocked `nullaudiodevice` | Notice → title → menu → new game → dialogue | Manager Windows, captured 1920×1080 frames |
+| WA-SAVE | Second page, first slot, then restart in the same disposable data directory | Original dialogue restored | Equal pixel hashes for pre-save, load, quick load, and a separate process loading the slot |
+| WA-CHOICE | Save at the first two-way choice, select each answer in an isolated copy | Branch-specific events, then convergence | S00035 vs S00036, both continue through S00037 to S00050 |
+| WA-CLOCK | Rapid advance while loading large textures and fonts | No growing PCM debt or rejected input | Manager processed 188 inputs in 1,080 samples after switching to the host's accepted/played counters |
+| WA-INTRO | Logo sequence, title, prologue movie | Render both media types | MPEG-4 Visual/AAC 5.0 and AVC/AAC stereo captured; no physical sound device used |
+| WA-DAY | Continue after the opening, then choose a location and a topic | Calendar and scheduled scene changes | Captured two actors, date card, map, topic selection and subsequent events |
+| WA-TALK | Select an encounter, wait for its introduction, choose a topic | The table supplies the preamble and the selected conversation | P29020 → P29030 → topic selection → P20110; subsequent day entered |
+| WA-END | Continue a disposable playthrough into February | Event completion updates global progress independently of manual slots | S10060, WA_ed, return to title and earned gallery access; other endings unverified |
+| WA-EXTRA | Reopen the earned system data | Show unlocked and locked content separately | Captured album, locked thumbnail, unlocked ending preview and music list. All-clear voice page not reached |
+
+## Checkpoint
+
+`WA1-CHN`, original Win32 reference, x86-64 Manager. Baseline `e7e5354` was the first package, before font padding, audio clock and UV corrections. The engine reads the matching Steam program's native data sections without executing it. The day table (`5CC398`) contains 686 encounter records for days 4–119. The nine topic tables resolve 305 panel references. The prologue tests use the original `Script.sdat` and isolated saves, never a modified script or pre-unlocked system file.
+
+The release-specific policy lives in `white_album/`. Other releases need independent evidence for their table layouts. Remaining acceptance work: compare every route, unlock, effect, pose and timing branch against the original, including the five references absent from this sample. Verify audible playback and non-Windows targets separately. No publisher or hosted CI run is part of this local validation.
 
 CoreKit owns host communication, PCM output and the video worker. The producer owns the VM clock, input semantics, package decoding and rendering. The White Album module owns edition selection, event/panel rules, title, options and narrative state. No original save or asset belongs in this repository.

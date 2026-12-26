@@ -1,24 +1,36 @@
+mod lip;
 mod model;
 mod raster;
 
-use crate::{graphics::W, invalid, take, texture::expand, word, Archive, Pack};
+use crate::{invalid, take, texture::expand, word, Archive, Pack};
 use model::Model;
-use std::{collections::HashMap, io::Result, path::Path};
+use std::{collections::HashMap, io::Result};
 
 pub(crate) struct Portraits {
     archive: Archive,
+    table: lip::LipTable,
+    envelopes: Archive,
+    voice: Option<lip::Envelope>,
     actors: [Option<Actor>; 2],
+}
+
+pub(crate) struct Pose {
+    pub mask: i32,
+    pub name: String,
+    pub center: f32,
+    pub expression: i32,
 }
 
 struct Actor {
     mask: i32,
-    pose: i32,
+    name: String,
     center: f32,
     model: Model,
     atlas: Atlas,
     clips: HashMap<i32, Clip>,
     expression: i32,
     ticks: usize,
+    mouths: HashMap<i32, lip::Cycle>,
 }
 
 struct Atlas {
@@ -111,7 +123,13 @@ impl Clip {
 }
 
 impl Actor {
-    fn load(bytes: &[u8], mask: i32, pose: i32, center: f32, expression: i32) -> Result<Self> {
+    fn load(bytes: &[u8], pose: Pose, table: &lip::LipTable) -> Result<Self> {
+        let Pose {
+            mask,
+            name,
+            center,
+            expression,
+        } = pose;
         let pack = Pack::parse(bytes)?;
         let mut files = HashMap::new();
         for item in pack.entries() {
@@ -127,7 +145,9 @@ impl Actor {
         let mut model = Model::read(&decompress(file(b"face.lz7")?, None)?, height as f32 * 1.5)?;
         let atlas = Atlas::read(file(b"tex_all.tex")?)?;
         let mut clips = HashMap::new();
-        for (name, data) in files {
+        let mut mouths = HashMap::new();
+        for (name_bytes, &data) in &files {
+            let name = name_bytes.as_slice();
             if let Some(number) = name.strip_suffix(b".amb") {
                 let key = std::str::from_utf8(number)
                     .ok()
@@ -136,59 +156,75 @@ impl Actor {
                 clips.insert(key, Clip::read(data, model.layer_count())?);
             }
         }
+        for &expression in clips.keys() {
+            if let Some(cycle) = table.sequence(&name, expression, &files)? {
+                mouths.insert(expression, cycle);
+            }
+        }
         model.pose(clips.get(&expression).ok_or_else(invalid)?, 0, center);
         Ok(Self {
             mask,
-            pose,
+            name,
             center,
             model,
             atlas,
             clips,
             expression,
             ticks: 0,
+            mouths,
         })
     }
 }
 
 impl Portraits {
-    pub(crate) fn open(root: &Path) -> Result<Self> {
+    pub(crate) fn new(archive: Archive, table: &[u8], envelopes: Archive) -> Result<Self> {
         Ok(Self {
-            archive: Archive::open(&root.join("Data/Game/MP/C.pck"))?,
+            archive,
+            table: lip::LipTable::read(table)?,
+            envelopes,
+            voice: None,
             actors: [None, None],
         })
     }
 
-    pub(crate) fn show(&mut self, args: &[i32], time: i32) -> Result<()> {
-        let &[mask, code, position, slot, ..] = args else {
-            return Err(invalid());
-        };
-        let actor = self.actors.get_mut(slot as usize).ok_or_else(invalid)?;
-        let speaker = match mask.trailing_zeros() {
-            0 => 13,
-            bit @ 1..=13 => bit - 1,
-            _ => return Err(invalid()),
-        };
-        let mut pose = code % 100_000 / 100;
-        // Time mode 8 selects the alternate outfit for these speakers.
-        if time == 8 && code < 100_000 && matches!(speaker, 0 | 1 | 6) {
-            pose = pose / 10 * 10 + 1;
-        }
-        let expression = code % 100 * 10;
-        let center = match position {
-            0 => W as f32 * 0.25,
-            1 | 3 => W as f32 * 0.5,
-            2 => W as f32 * 0.75,
-            _ => return Err(invalid()),
-        };
-        if let Some(current) = actor.as_mut().filter(|a| a.mask == mask && a.pose == pose) {
+    pub(crate) fn speak(&mut self, mask: i32, key: &str) -> Result<()> {
+        self.voice = Some(lip::Envelope::read(
+            self.envelopes.read(&format!("{key}.env"))?,
+            mask,
+        )?);
+        Ok(())
+    }
+
+    pub(crate) fn silence(&mut self) {
+        self.voice = None;
+    }
+
+    pub(crate) fn show(
+        &mut self,
+        slot: usize,
+        pose: Pose,
+        recolor: bool,
+        transform: impl FnOnce(&mut [u8]),
+    ) -> Result<()> {
+        let actor = self.actors.get_mut(slot).ok_or_else(invalid)?;
+        if let Some(current) = actor.as_mut().filter(|a| !recolor && a.name == pose.name) {
+            let Pose {
+                mask,
+                center,
+                expression,
+                ..
+            } = pose;
+            current.mask = mask;
             let clip = current.clips.get(&expression).ok_or_else(invalid)?;
             current.center = center;
             current.expression = expression;
             current.ticks = 0;
             current.model.pose(clip, 0, center);
         } else {
-            let bytes = self.archive.read(&format!("C{speaker:x}{pose:03}.pck"))?;
-            *actor = Some(Actor::load(&bytes, mask, pose, center, expression)?);
+            let bytes = self.archive.read(&format!("{}.pck", pose.name))?;
+            let mut next = Actor::load(&bytes, pose, &self.table)?;
+            transform(&mut next.atlas.pixels);
+            *actor = Some(next);
         }
         Ok(())
     }
@@ -203,12 +239,19 @@ impl Portraits {
 
     pub(crate) fn draw(&self, pixels: &mut [u8]) {
         for actor in self.actors.iter().flatten() {
-            actor.model.draw(&actor.atlas, pixels);
+            let mouth = self
+                .voice
+                .as_ref()
+                .and_then(|voice| voice.mouth(actor.mask, actor.mouths.get(&actor.expression)?));
+            actor.model.draw(&actor.atlas, pixels, mouth);
         }
     }
 
     pub(crate) fn advance(&mut self, frames: u32) -> bool {
-        let mut changed = false;
+        let mut changed = self.voice.is_some();
+        if self.voice.as_mut().is_some_and(|v| !v.advance(frames)) {
+            self.voice = None;
+        }
         for actor in self.actors.iter_mut().flatten() {
             let clip = &actor.clips[&actor.expression];
             let ticks = actor

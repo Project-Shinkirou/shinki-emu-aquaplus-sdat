@@ -1,11 +1,14 @@
 [
-  {"schema":"roukaku.user_input_sequence.v1","session":"prologue","sequence":1,"tick":1,"event":{"type":"checkpoint","id":"title"}},
-  {"schema":"roukaku.user_input_sequence.v1","session":"prologue","sequence":2,"tick":5,"event":{"type":"keyboard","physical_key":"Enter","logical_key":"Enter","state":"pressed","repeat":false}},
-  {"schema":"roukaku.user_input_sequence.v1","session":"prologue","sequence":3,"tick":6,"event":{"type":"keyboard","physical_key":"Enter","logical_key":"Enter","state":"released","repeat":false}},
-  {"schema":"roukaku.user_input_sequence.v1","session":"prologue","sequence":4,"tick":28,"event":{"type":"checkpoint","id":"menu"}},
-  {"schema":"roukaku.user_input_sequence.v1","session":"prologue","sequence":5,"tick":30,"event":{"type":"keyboard","physical_key":"Enter","logical_key":"Enter","state":"pressed","repeat":false}},
-  {"schema":"roukaku.user_input_sequence.v1","session":"prologue","sequence":6,"tick":31,"event":{"type":"keyboard","physical_key":"Enter","logical_key":"Enter","state":"released","repeat":false}},
-  {"schema":"roukaku.user_input_sequence.v1","session":"prologue","sequence":7,"tick":140,"event":{"type":"checkpoint","id":"dialogue"}},
-  {"schema":"roukaku.user_input_sequence.v1","session":"prologue","sequence":8,"tick":150,"event":{"type":"keyboard","physical_key":"Space","logical_key":" ","state":"pressed","repeat":false}},
-  {"schema":"roukaku.user_input_sequence.v1","session":"prologue","sequence":9,"tick":151,"event":{"type":"keyboard","physical_key":"Space","logical_key":" ","state":"released","repeat":false}}
+  {"schema":"roukaku.user_input_sequence.v1","session":"prologue","sequence":1,"tick":1,"event":{"type":"checkpoint","id":"notice"}},
+  {"schema":"roukaku.user_input_sequence.v1","session":"prologue","sequence":2,"tick":5,"event":{"type":"keyboard","physical_key":"Escape","logical_key":"Escape","state":"pressed","repeat":false}},
+  {"schema":"roukaku.user_input_sequence.v1","session":"prologue","sequence":3,"tick":6,"event":{"type":"keyboard","physical_key":"Escape","logical_key":"Escape","state":"released","repeat":false}},
+  {"schema":"roukaku.user_input_sequence.v1","session":"prologue","sequence":4,"tick":50,"event":{"type":"checkpoint","id":"title"}},
+  {"schema":"roukaku.user_input_sequence.v1","session":"prologue","sequence":5,"tick":60,"event":{"type":"keyboard","physical_key":"Enter","logical_key":"Enter","state":"pressed","repeat":false}},
+  {"schema":"roukaku.user_input_sequence.v1","session":"prologue","sequence":6,"tick":61,"event":{"type":"keyboard","physical_key":"Enter","logical_key":"Enter","state":"released","repeat":false}},
+  {"schema":"roukaku.user_input_sequence.v1","session":"prologue","sequence":7,"tick":180,"event":{"type":"checkpoint","id":"menu"}},
+  {"schema":"roukaku.user_input_sequence.v1","session":"prologue","sequence":8,"tick":190,"event":{"type":"keyboard","physical_key":"Enter","logical_key":"Enter","state":"pressed","repeat":false}},
+  {"schema":"roukaku.user_input_sequence.v1","session":"prologue","sequence":9,"tick":191,"event":{"type":"keyboard","physical_key":"Enter","logical_key":"Enter","state":"released","repeat":false}},
+  {"schema":"roukaku.user_input_sequence.v1","session":"prologue","sequence":10,"tick":420,"event":{"type":"checkpoint","id":"dialogue"}},
+  {"schema":"roukaku.user_input_sequence.v1","session":"prologue","sequence":11,"tick":430,"event":{"type":"keyboard","physical_key":"Space","logical_key":" ","state":"pressed","repeat":false}},
+  {"schema":"roukaku.user_input_sequence.v1","session":"prologue","sequence":12,"tick":431,"event":{"type":"keyboard","physical_key":"Space","logical_key":" ","state":"released","repeat":false}}
 ]

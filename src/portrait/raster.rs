@@ -43,7 +43,9 @@ pub(super) fn draw(
     let width = atlas.width as f32;
     let height = atlas.height as f32;
     let scale_u = width * (u1 - u0) / (right - left);
-    let scale_v = height * (v1 - v0) / (top - bottom);
+    // MOTI's atlas is bottom-up inside each region. The region bounds
+    // have already been converted from atlas space to decoded row offsets.
+    let scale_v = height * (v0 - v1) / (top - bottom);
     let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
     for &ids in triangles {
         let rest = ids.map(|i| points[i as usize]);
@@ -61,7 +63,7 @@ pub(super) fn draw(
                 x,
                 y,
                 u: u0 * width + (s - left) * scale_u,
-                v: v0 * height + (t - bottom) * scale_v,
+                v: v1 * height + (t - bottom) * scale_v,
             }
         });
         if a.y > b.y {

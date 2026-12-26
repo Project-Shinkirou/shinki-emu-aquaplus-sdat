@@ -1,10 +1,13 @@
 use super::{
+    calendar::Destination,
     catalog::{Event, State},
     edition::Edition,
+    extras::{Extras, Progress},
     options::{Options, DEFAULTS},
     scene::{Scene, SceneState},
     slots::{self, Selection, Slots},
     title::{Outcome, Title},
+    toolbar::{Command, Toolbar},
     Scripts,
 };
 use crate::{
@@ -25,22 +28,79 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Default, Serialize, Deserialize)]
+struct System {
+    progress: Progress,
+    read: HashSet<u32>,
+}
+
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct Story {
     state: State,
     event: usize,
+    #[serde(default)]
+    place: Option<u32>,
+    #[serde(default)]
+    topics: Vec<usize>,
+    #[serde(default)]
+    panel: Option<usize>,
     main: Cursor,
     sub: Option<Cursor>,
     choices: Vec<String>,
     selected: usize,
     waiting: bool,
+    #[serde(default)]
+    continuation: bool,
+    #[serde(default)]
+    revealed: usize,
     lines: Vec<String>,
     speaker: i32,
     voice: Option<i32>,
     music: Option<i32>,
     show_date: bool,
     history: Vec<Vec<String>>,
-    read: HashSet<u32>,
+}
+impl Story {
+    fn append_message(&mut self, raw: &str) {
+        let text = raw.strip_suffix("\\k").unwrap_or(raw);
+        let mut chars = text.chars().peekable();
+        if self.lines.is_empty() {
+            self.lines.push(String::new());
+        }
+        let mut width: usize = self
+            .lines
+            .last()
+            .unwrap()
+            .chars()
+            .map(|c| if c.is_ascii() { 1 } else { 2 })
+            .sum();
+        let mut color = false;
+        while let Some(c) = chars.next() {
+            if c == '<' && chars.peek() == Some(&'c') {
+                chars.next();
+                chars.next();
+                color = true;
+                continue;
+            }
+            if c == '>' && color {
+                color = false;
+                continue;
+            }
+            let newline = c == '\\' && chars.peek() == Some(&'n');
+            let size = if c.is_ascii() { 1 } else { 2 };
+            if newline || width + size > 72 {
+                self.lines.push(String::new());
+                width = 0;
+                if newline {
+                    chars.next();
+                    continue;
+                }
+            }
+            self.lines.last_mut().unwrap().push(c);
+            width += size;
+        }
+        self.continuation = raw.ends_with("\\k");
+    }
 }
 #[derive(Serialize, Deserialize)]
 pub(super) struct Save {
@@ -86,7 +146,10 @@ enum Mode {
     Load,
     Save,
     Quit,
+    System,
     Locations,
+    Topics,
+    Calendar,
     Extras,
 }
 
@@ -95,8 +158,11 @@ pub(crate) struct Player {
     index: HashMap<String, Range<usize>>,
     identity: String,
     mode: Mode,
+    boot: Option<super::boot::Boot>,
     title: Title,
     scene: Scene,
+    system: System,
+    extras: Option<Extras>,
     story: Story,
     font_pack: Archive,
     font: Option<Font>,
@@ -114,9 +180,14 @@ pub(crate) struct Player {
     from_title: bool,
     auto: bool,
     skip: bool,
+    high_skip: bool,
+    toolbar: Toolbar,
+    guide: Atlas,
     auto_wait: u32,
     reveal: u32,
-    locations: Vec<usize>,
+    locations: Vec<Destination>,
+    calendar: Option<Atlas>,
+    card_ticks: u32,
 }
 impl Player {
     pub fn open(root: &Path, edition: Edition, data: Option<&Path>) -> Result<Self> {
@@ -125,6 +196,11 @@ impl Player {
             .map(Path::to_owned)
             .or_else(desktop_data)
             .map(|d| d.join("aquaplus-sdat").join(&identity));
+        let system = match storage.as_ref().map(|d| fs::read(d.join("system.json"))) {
+            Some(Ok(bytes)) => serde_json::from_slice(&bytes).map_err(Error::other)?,
+            Some(Err(e)) if e.kind() != ErrorKind::NotFound => return Err(e),
+            _ => System::default(),
+        };
         let quick = match storage.as_ref().map(|d| fs::read(d.join("quick.json"))) {
             Some(Ok(bytes)) => serde_json::from_slice::<Save>(&bytes)
                 .ok()
@@ -147,17 +223,23 @@ impl Player {
             );
         }
         let title = Title::open(&edition.dir)?;
-        let scene = Scene::open(root)?;
+        let scene = Scene::open(root, edition.calendar.tint)?;
         let font_pack = Archive::open(&edition.dir.join("Font.pck"))?;
         let ui = Atlas::load(&fs::read(edition.dir.join("GameParts.tex"))?)?;
         Ok(Self {
+            high_skip: false,
+            toolbar: Toolbar::open(&edition.dir)?,
+            guide: Atlas::load(&fs::read(edition.dir.join("GuideParts.tex"))?)?,
             edition,
             index,
             identity,
             mode: Mode::Title,
             title,
             scene,
+            system,
+            extras: None,
             story: Story::default(),
+            boot: None,
             font_pack,
             font: None,
             ui,
@@ -177,26 +259,34 @@ impl Player {
             auto_wait: 0,
             reveal: 0,
             locations: Vec::new(),
+            calendar: None,
+            card_ticks: 0,
         })
     }
-    pub fn start(&mut self, pixels: &mut [u8], mixer: &mut Mixer) -> Result<()> {
+    pub fn boot(&mut self, pixels: &mut [u8]) -> Result<()> {
+        self.boot = Some(super::boot::Boot::open(&self.edition.dir, pixels)?);
+        Ok(())
+    }
+    fn start(&mut self, pixels: &mut [u8], mixer: &mut Mixer) -> Result<()> {
+        self.boot = None;
         self.mode = Mode::Title;
         self.movie = None;
         self.auto = false;
         self.skip = false;
-        self.title.set_available(
-            self.quick.is_some(),
-            self.story
-                .state
-                .completed
-                .keys()
-                .any(|k| k.starts_with("S93")),
-        );
+        self.high_skip = false;
+        self.toolbar.close();
+        self.extras = None;
+        self.title
+            .set_available(self.quick.is_some(), self.system.progress.available());
         self.apply_audio(mixer);
         self.title.start(pixels, mixer)
     }
     pub fn audio(&mut self, mixer: &mut Mixer, stereo: &mut [f32]) {
-        if let Some(movie) = &mut self.movie {
+        if let Some(movie) = self.boot.as_mut().and_then(|b| b.movie.as_mut()) {
+            movie.audio(stereo);
+        } else if let Some(movie) = self.extras.as_mut().and_then(|e| e.movie.as_mut()) {
+            movie.audio(stereo);
+        } else if let Some(movie) = &mut self.movie {
             movie.audio(stereo);
         } else {
             mixer.render(stereo);
@@ -219,12 +309,34 @@ impl Player {
             self.edition.panels.get(id - n).ok_or_else(invalid)
         }
     }
+    fn set_scene_context(&mut self, id: usize) -> Result<()> {
+        let overrides = if id < self.edition.events.len() {
+            &self
+                .story
+                .topics
+                .iter()
+                .filter_map(|&id| self.edition.panels.get(id - self.edition.events.len()))
+                .flat_map(|e| e.overrides.iter().copied())
+                .collect::<Vec<_>>()
+        } else {
+            &self
+                .edition
+                .panels
+                .get(id - self.edition.events.len())
+                .ok_or_else(invalid)?
+                .overrides
+        };
+        self.scene
+            .set_context(self.story.state.day, self.story.place, overrides);
+        Ok(())
+    }
     fn load_event(&mut self, id: usize) -> Result<()> {
         let name = self.event(id)?.key.clone();
         if !self.index.contains_key(&name) {
             return Err(Error::new(ErrorKind::NotFound, name));
         }
         self.story.event = id;
+        self.set_scene_context(id)?;
         self.story.main = Cursor::new(name);
         self.story.sub = None;
         self.story.waiting = false;
@@ -242,6 +354,53 @@ impl Player {
             .chain(&self.edition.panels)
             .enumerate()
     }
+    fn visit(&mut self, destination: Destination, pixels: &[u8]) -> Result<()> {
+        self.story.place = Some(destination.place);
+        self.story.topics.clear();
+        if destination.topic.is_none() {
+            return self.load_event(destination.id);
+        }
+        let actor = destination.actor.ok_or_else(invalid)?;
+        self.story.topics.extend(
+            self.edition
+                .calendar
+                .panels(
+                    &self.story.state,
+                    &self.edition.panels,
+                    self.edition.events.len(),
+                )
+                .into_iter()
+                .filter(|d| d.actor == Some(actor) && d.place == destination.place)
+                .map(|d| d.id),
+        );
+        if self.story.topics.is_empty() {
+            return Err(invalid());
+        }
+        self.story.state.begin_conversation(actor);
+        // Native location indices map to backgrounds, not script IDs.
+        let bg = [16, 21, 13, 8, 10, 31, 12, 11, 18, 3, 3]
+            .get(destination.place as usize)
+            .copied()
+            .ok_or_else(invalid)?;
+        self.scene.command(22, &[200, bg, 0, 0], 0, 0, pixels)?;
+        let digit = *b"012345867".get(actor).ok_or_else(invalid)?;
+        let intro = self.edition.events.iter().position(|e| {
+            let key = e.key.as_bytes();
+            key.len() >= 3
+                && key[0] == b'P'
+                && key[1] == digit
+                && key[2] == b'9'
+                && e.places.contains(&destination.place)
+                && self.story.state.eligible(e, true)
+        });
+        if let Some(id) = intro {
+            return self.load_event(id);
+        }
+        self.mode = Mode::Topics;
+        self.overlay_row = 0;
+        Ok(())
+    }
+
     fn next_event(&mut self, pixels: &mut [u8], mixer: &mut Mixer) -> Result<()> {
         let id = self.story.event;
         let event = if id < self.edition.events.len() {
@@ -252,7 +411,16 @@ impl Player {
                 .get(id - self.edition.events.len())
                 .ok_or_else(invalid)?
         };
+        let transition = event.transition;
+        let period = self.story.state.period;
         self.story.state.finish(event);
+        self.system.progress.completed.insert(event.key.clone());
+        if transition == 4 {
+            self.system.progress.finish(&self.story.state);
+        }
+        if self.storage.is_some() {
+            self.persist("system.json", &self.system)?;
+        }
         let next = if event.choices.is_empty() {
             &event.next
         } else {
@@ -266,46 +434,129 @@ impl Player {
         if let Some(id) = direct {
             return self.load_event(id);
         }
-        if self.story.state.day >= 120 {
+        if transition == 3 && !self.story.topics.is_empty() {
+            self.mode = Mode::Topics;
+            self.overlay_row = 0;
+            self.story.lines.clear();
+            return Ok(());
+        }
+        if let Some(panel) = self.story.panel.take() {
+            let record = self.edition.panels.get(panel).ok_or_else(invalid)?;
+            self.story.state.award_topic(record);
+        }
+        self.story.topics.clear();
+        if transition == 4 || self.story.state.day >= 120 {
             return self.start(pixels, mixer);
         }
-        let mut available: Vec<_> = self
-            .candidates()
-            .filter(|(_, e)| self.story.state.eligible(e, false))
-            .map(|(i, _)| i)
-            .collect();
-        if self.story.state.period == 0 {
+        if transition == 2 {
+            return self.date_card(mixer);
+        }
+        self.story.state.period = match (period, transition) {
+            (0, 0 | 5) => 1,
+            (0 | 1, 1 | 5) => 2,
+            (2, 1 | 5) => {
+                self.story.state.set_day(self.story.state.day + 1, 0);
+                return self.date_card(mixer);
+            }
+            (_, 0) => 0,
+            _ => self.story.state.period,
+        };
+        self.select_phase(pixels, mixer)
+    }
+    fn date_card(&mut self, mixer: &mut Mixer) -> Result<()> {
+        if self.story.state.day >= 120 {
+            self.finished = true;
+            return Ok(());
+        }
+        if self.calendar.is_none() {
+            self.calendar = Some(Atlas::load(&fs::read(
+                self.edition.dir.join("CalendarParts.tex"),
+            )?)?);
+        }
+        self.mode = Mode::Calendar;
+        self.story.place = None;
+        self.card_ticks = if self.skip { 15 } else { 120 };
+        mixer.stop_all();
+        let name = match self.story.state.day.cmp(&53) {
+            std::cmp::Ordering::Less => "SE_9614",
+            std::cmp::Ordering::Equal => "SE_9616",
+            std::cmp::Ordering::Greater => "SE_9617",
+        };
+        mixer.play_se(0, name, false)
+    }
+    fn select_phase(&mut self, pixels: &mut [u8], mixer: &mut Mixer) -> Result<()> {
+        let events = &self.edition.events;
+        let state = &mut self.story.state;
+        if state.day >= 120 {
+            return self.start(pixels, mixer);
+        }
+        if state.period == 0 {
             const ORDER: [u32; 9] = [1, 3, 2, 6, 4, 5, 0, 15, 14];
-            available.retain(|&i| i < self.edition.events.len());
-            if let Some(&id) = available.iter().min_by_key(|&&i| {
-                let e = &self.edition.events[i];
-                (
-                    e.kind,
-                    ORDER
-                        .iter()
-                        .position(|&g| g == e.group)
-                        .unwrap_or(ORDER.len()),
-                )
-            }) {
+            if let Some((id, _)) = events
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| {
+                    (!e.key.starts_with("S9") || e.key.starts_with("S93"))
+                        && state.eligible(e, false)
+                })
+                .min_by_key(|(_, e)| {
+                    (
+                        e.kind,
+                        ORDER
+                            .iter()
+                            .position(|&g| g == e.group)
+                            .unwrap_or(ORDER.len()),
+                    )
+                })
+            {
                 return self.load_event(id);
             }
+            state.period = 1;
         }
-        match available.as_slice() {
-            [] => Err(Error::new(
-                ErrorKind::Unsupported,
-                format!(
-                    "no eligible event after {} on day {}",
-                    self.story.main.name, self.story.state.day
-                ),
-            )),
-            [only] => self.load_event(*only),
-            _ => {
-                self.locations = available;
+        if state.period == 1 {
+            self.locations.clear();
+            for (id, event) in events
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| !e.key.starts_with("S9") && state.eligible(e, false))
+            {
+                for &place in &event.places {
+                    self.locations.push(Destination {
+                        id,
+                        place,
+                        actor: event.actors.first().copied().map(|v| v as usize),
+                        topic: None,
+                    });
+                }
+            }
+            self.locations.extend(self.edition.calendar.panels(
+                state,
+                &self.edition.panels,
+                events.len(),
+            ));
+            self.locations.sort_by_key(|d| (d.place, d.actor, d.topic));
+            self.locations.dedup_by(|a, b| {
+                a.topic.is_some() && b.topic.is_some() && a.place == b.place && a.actor == b.actor
+            });
+            if !self.locations.is_empty() {
                 self.mode = Mode::Locations;
                 self.overlay_row = 0;
-                Ok(())
+                return Ok(());
             }
+            state.period = 2;
         }
+        if let Some((id, _)) = events
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                (!e.key.starts_with("S9") || e.key.starts_with("S91")) && state.eligible(e, false)
+            })
+            .min_by_key(|(_, e)| e.kind)
+        {
+            return self.load_event(id);
+        }
+        state.set_day(state.day + 1, 0);
+        self.date_card(mixer)
     }
     fn capture(&mut self, pixels: &[u8]) {
         self.preview.clear();
@@ -353,6 +604,7 @@ impl Player {
         self.preview = save.thumbnail;
         self.scene.restore(save.scene)?;
         self.story = save.story;
+        self.set_scene_context(self.story.event)?;
         self.mode = Mode::Story;
         self.movie = None;
         self.reveal = u32::MAX;
@@ -377,6 +629,16 @@ impl Player {
             Outcome::Redraw => return Ok(true),
             Outcome::NewGame => {
                 self.story = Story::default();
+                for event in &self.edition.events {
+                    if let Some(id) = event.clear_register() {
+                        if self.system.progress.completed.contains(&event.key) {
+                            self.story.state.registers.insert(id, 1);
+                        }
+                    }
+                }
+                if self.story.state.register(165) != 0 || self.story.state.register(166) != 0 {
+                    self.story.state.registers.insert(189, 1);
+                }
                 self.scene.restore(SceneState::default())?;
                 let id = self
                     .edition
@@ -399,12 +661,18 @@ impl Player {
                 self.open_options(pixels)?;
                 return Ok(true);
             }
-            Outcome::Load | Outcome::Extras | Outcome::Quit => {
+            Outcome::Extras => {
+                let mut extras = Extras::open(&self.edition.dir, &self.system.progress)?;
+                self.mode = Mode::Extras;
+                extras.draw(pixels)?;
+                self.extras = Some(extras);
+                return Ok(true);
+            }
+            Outcome::Load | Outcome::Quit => {
                 self.from_title = true;
                 self.overlay_row = 0;
                 self.mode = match outcome {
                     Outcome::Load => Mode::Load,
-                    Outcome::Extras => Mode::Extras,
                     _ => Mode::Quit,
                 };
             }
@@ -441,9 +709,11 @@ impl Player {
             "KeyA" => {
                 self.auto = !self.auto;
                 self.skip = false;
+                self.high_skip = false;
             }
             "ControlLeft" | "ControlRight" => {
                 self.skip = !self.skip;
+                self.high_skip = false;
                 self.auto = false;
             }
             "KeyO" => {
@@ -468,6 +738,24 @@ impl Player {
         }
     }
     pub fn input(&mut self, action: Action, pixels: &mut [u8], mixer: &mut Mixer) -> Result<bool> {
+        if let Some(extras) = &mut self.extras {
+            if extras.input(action, pixels, mixer)? {
+                self.start(pixels, mixer)?;
+            }
+            return Ok(true);
+        }
+        if let Some(boot) = &mut self.boot {
+            if action == Action::Back {
+                self.start(pixels, mixer)?;
+            } else if matches!(action, Action::Confirm | Action::Pointer(_, _, true)) {
+                if boot.next(pixels)? {
+                    self.start(pixels, mixer)?;
+                }
+            } else {
+                return Ok(false);
+            }
+            return Ok(true);
+        }
         if self.movie.is_some() {
             if matches!(
                 action,
@@ -476,6 +764,12 @@ impl Player {
                 self.movie = None;
                 self.paint(pixels)?;
                 return Ok(true);
+            }
+            return Ok(false);
+        }
+        if self.mode == Mode::Calendar {
+            if matches!(action, Action::Confirm | Action::Pointer(_, _, true)) {
+                self.card_ticks = 0;
             }
             return Ok(false);
         }
@@ -518,15 +812,25 @@ impl Player {
             let count = match self.mode {
                 Mode::Load | Mode::Save => 100,
                 Mode::Locations => self.locations.len(),
+                Mode::Topics => self.story.topics.len(),
                 Mode::Backlog => self.story.history.len().max(1),
                 Mode::Quit => 2,
-                Mode::Extras => self.movies()?.len(),
+                Mode::System => 4,
                 _ => return Err(invalid()),
             };
             match action {
+                Action::Back if matches!(self.mode, Mode::Locations | Mode::Topics) => {
+                    return Ok(false)
+                }
                 Action::Back => {
                     self.resume(pixels, mixer)?;
                     return Ok(true);
+                }
+                Action::Left | Action::Right if self.mode == Mode::Locations => {
+                    let page = self.overlay_row / 10;
+                    let pages = count.div_ceil(10);
+                    self.overlay_row =
+                        10 * ((page + if action == Action::Left { pages - 1 } else { 1 }) % pages);
                 }
                 Action::Up | Action::PageUp => {
                     self.overlay_row = (self.overlay_row + count - 1) % count
@@ -560,10 +864,22 @@ impl Player {
                             }
                         }
                     }
-                    Mode::Locations => self.load_event(self.locations[self.overlay_row])?,
+                    Mode::Locations => self.visit(self.locations[self.overlay_row], pixels)?,
+                    Mode::Topics => {
+                        let id = self.story.topics[self.overlay_row];
+                        self.story.panel = Some(
+                            id.checked_sub(self.edition.events.len())
+                                .ok_or_else(invalid)?,
+                        );
+                        self.story.topics.clear();
+                        self.load_event(id)?;
+                    }
                     Mode::Backlog => self.mode = Mode::Story,
-                    Mode::Extras => {
-                        self.movie = Some(Movie::open(&self.movies()?[self.overlay_row])?);
+                    Mode::System => {
+                        let key = ["KeyS", "KeyL", "KeyO", "KeyT"][self.overlay_row];
+                        self.mode = Mode::Story;
+                        self.paint(pixels)?;
+                        return self.shortcut(key, pixels, mixer);
                     }
                     Mode::Quit => {
                         if self.overlay_row == 1 {
@@ -579,13 +895,39 @@ impl Player {
             self.paint(pixels)?;
             return Ok(true);
         }
-        if action == Action::Back {
-            self.capture(pixels);
-            self.from_title = false;
-            self.overlay_row = 0;
-            self.mode = Mode::Save;
-            self.paint(pixels)?;
-            return Ok(true);
+        match self.toolbar.input(action) {
+            Command::None => (),
+            Command::Redraw => {
+                self.paint(pixels)?;
+                return Ok(true);
+            }
+            Command::Activate(id) => {
+                self.paint(pixels)?;
+                if !self.story.choices.is_empty() && matches!(id, 0..=2 | 5) {
+                    return Ok(true);
+                }
+                match id {
+                    0 => return self.shortcut("ControlLeft", pixels, mixer),
+                    1 => return self.shortcut("KeyA", pixels, mixer),
+                    2 => {
+                        self.high_skip = !self.high_skip;
+                        self.skip = self.high_skip;
+                        self.auto = false;
+                    }
+                    3 => return self.shortcut("KeyS", pixels, mixer),
+                    4 => return self.shortcut("KeyL", pixels, mixer),
+                    5 => return self.input(Action::PageUp, pixels, mixer),
+                    6 => return self.shortcut("KeyO", pixels, mixer),
+                    7 => {
+                        self.from_title = false;
+                        self.overlay_row = 0;
+                        self.mode = Mode::System;
+                    }
+                    _ => return Err(invalid()),
+                }
+                self.paint(pixels)?;
+                return Ok(true);
+            }
         }
         if action == Action::PageUp {
             self.from_title = false;
@@ -624,9 +966,16 @@ impl Player {
     fn resume_text(&mut self, mixer: &mut Mixer) {
         if self.story.waiting {
             self.story.waiting = false;
-            self.story.lines.clear();
+            if self.story.continuation {
+                self.story.revealed = self.text_len();
+                self.story.continuation = false;
+            } else {
+                self.story.revealed = 0;
+                self.story.lines.clear();
+            }
             if self.values[3] == 0 {
                 mixer.stop_voice();
+                self.scene.silence();
             }
         }
         self.story.main.delay = 0;
@@ -636,33 +985,25 @@ impl Player {
         self.story.lines.iter().map(|l| l.chars().count()).sum()
     }
     fn visible(&self) -> usize {
-        (self.reveal as f32 / (3.0 - self.values[0].clamp(0, 9) as f32 * 2.0 / 9.0)) as usize
-    }
-    fn movies(&self) -> Result<Vec<PathBuf>> {
-        let mut files = Vec::new();
-        for file in fs::read_dir(self.edition.dir.join("Movie"))? {
-            let file = file?;
-            let path = file.path();
-            if path.extension().is_some_and(|e| e == "movie")
-                && !file
-                    .file_name()
-                    .to_string_lossy()
-                    .starts_with("MovieThumbnail")
-            {
-                files.push(path);
-            }
-        }
-        files.sort();
-        Ok(files)
+        self.story.revealed.saturating_add(
+            (self.reveal as f32 / (3.0 - self.values[0].clamp(0, 9) as f32 * 2.0 / 9.0)) as usize,
+        )
     }
     fn paint(&mut self, pixels: &mut [u8]) -> Result<()> {
+        if self.mode == Mode::Calendar {
+            return self.edition.calendar.draw(
+                self.calendar.as_ref().ok_or_else(invalid)?,
+                &self.story.state,
+                pixels,
+            );
+        }
         self.scene.draw(pixels);
         if self.mode == Mode::Story
             && self.story.lines.is_empty()
             && self.story.choices.is_empty()
             && !self.story.show_date
         {
-            return Ok(());
+            return self.toolbar.draw(pixels, None);
         }
         if self.font.is_none() {
             self.font = Some(Font::load(
@@ -689,6 +1030,14 @@ impl Player {
                 self.ui.draw(pixels, 131, 1740, 990)?;
             }
             if !self.story.lines.is_empty() {
+                if let Some(name) = self
+                    .edition
+                    .calendar
+                    .speakers
+                    .get(self.story.speaker.trailing_zeros() as usize)
+                {
+                    font.line(pixels, name, 204, 746);
+                }
                 let mut remaining = self.visible();
                 for (row, line) in self.story.lines.iter().enumerate() {
                     let end = line
@@ -707,11 +1056,50 @@ impl Player {
                     font.line(pixels, ">", 620, y + 6);
                 }
             }
+            let active = if self.high_skip {
+                Some(2)
+            } else if self.auto {
+                Some(1)
+            } else if self.skip {
+                Some(0)
+            } else {
+                None
+            };
+            self.toolbar.draw(pixels, active)?;
         } else {
             for p in pixels.as_chunks_mut::<4>().0 {
                 for c in &mut p[..3] {
                     *c /= 3;
                 }
+            }
+            if self.mode == Mode::Topics {
+                self.guide.draw(pixels, 9, 960, 108)?;
+                for (i, &id) in self.story.topics.iter().enumerate() {
+                    let topic = self.event(id)?.kind as usize;
+                    let y = 215 + i as i32 * 70;
+                    let selected = i == self.overlay_row;
+                    if selected {
+                        self.ui.draw(pixels, 92, 960, y)?;
+                    }
+                    self.ui.draw(
+                        pixels,
+                        if selected { 69 + topic } else { 64 + topic },
+                        960,
+                        y,
+                    )?;
+                }
+                return Ok(());
+            }
+            if self.mode == Mode::System {
+                for row in 0..4 {
+                    let y = 215 + 70 * row as i32;
+                    if self.overlay_row == row {
+                        self.ui.draw(pixels, 92, 960, y)?;
+                    }
+                    self.guide.draw(pixels, 3 + row, 960, y)?;
+                }
+                self.guide.draw(pixels, 7, 960, 540)?;
+                return Ok(());
             }
             if matches!(self.mode, Mode::Save | Mode::Load) {
                 if self.slots.is_none() {
@@ -732,14 +1120,16 @@ impl Player {
                 }
                 let map = self.map.as_ref().unwrap();
                 let base = self.overlay_row / 10 * 10;
-                for (row, &id) in self.locations.iter().skip(base).take(10).enumerate() {
-                    let event = self.event(id)?;
+                for (row, destination) in self.locations.iter().skip(base).take(10).enumerate() {
                     let selected = base + row == self.overlay_row;
-                    let place = event.places.first().copied().unwrap_or(0).min(10) as usize;
+                    let place = destination.place.min(10) as usize;
                     let y = 215 + row as i32 * 70;
                     map.draw(pixels, 28 + place + if selected { 11 } else { 0 }, 460, y)?;
-                    for (j, &actor) in event.actors.iter().filter(|&&id| id < 9).enumerate() {
-                        map.draw(pixels, 75 + actor as usize, 640 + j as i32 * 72, y)?;
+                    if let Some(actor) = destination.actor.filter(|&a| a < 9) {
+                        map.draw(pixels, 75 + actor, 620, y)?;
+                    }
+                    if destination.topic.is_some() {
+                        map.draw(pixels, 65, 730, y)?;
                     }
                     if selected {
                         map.draw(pixels, 22 + place.min(5), 1320, 540)?;
@@ -751,11 +1141,6 @@ impl Player {
             let labels = match self.mode {
                 Mode::Quit => vec!["CANCEL".into(), "QUIT".into()],
                 Mode::Backlog => self.story.history.iter().map(|l| l.join("")).collect(),
-                Mode::Extras => self
-                    .movies()?
-                    .iter()
-                    .filter_map(|p| p.file_stem()?.to_str().map(str::to_owned))
-                    .collect(),
                 _ => Vec::new(),
             };
             let base = self.overlay_row / 10 * 10;
@@ -770,6 +1155,28 @@ impl Player {
         Ok(())
     }
     pub fn advance(&mut self, frames: u32, pixels: &mut [u8], mixer: &mut Mixer) -> Result<bool> {
+        if let Some(extras) = &mut self.extras {
+            extras.update_audio(mixer)?;
+            return extras.advance(frames, pixels);
+        }
+        if let Some(boot) = &mut self.boot {
+            let (dirty, done) = boot.advance(frames, pixels)?;
+            if done {
+                self.start(pixels, mixer)?;
+            }
+            return Ok(dirty);
+        }
+        if self.mode == Mode::Calendar {
+            self.card_ticks = self.card_ticks.saturating_sub(frames);
+            if self.card_ticks > 0 {
+                return Ok(false);
+            }
+            self.select_phase(pixels, mixer)?;
+            if self.mode != Mode::Title {
+                self.paint(pixels)?;
+            }
+            return Ok(true);
+        }
         if let Some(movie) = &mut self.movie {
             if movie.advance(frames, pixels)? {
                 self.movie = None;
@@ -847,10 +1254,10 @@ impl Player {
                 Token::Text {
                     line, field, id, ..
                 } => {
-                    if !self.story.read.contains(id) && self.values[2] == 0 {
+                    if !self.high_skip && !self.system.read.contains(id) && self.values[2] == 0 {
                         self.skip = false;
                     }
-                    self.story.read.insert(*id);
+                    self.system.read.insert(*id);
                     let mask = self.story.voice.take().unwrap_or(self.story.speaker) & 0x3fff;
                     if mask >= 2
                         && self
@@ -862,13 +1269,18 @@ impl Player {
                     {
                         let number = *line as u32 * 10 + *field as u32;
                         let voice = format!("{}_{number:04}_{mask:05}", cursor.name);
-                        if let Err(e) = mixer.play_voice(&voice) {
-                            if e.kind() != ErrorKind::NotFound {
-                                return Err(e);
-                            }
+                        match mixer.play_voice(&voice) {
+                            Ok(()) => self.scene.speak(mask, &voice)?,
+                            Err(e) if e.kind() == ErrorKind::NotFound => self.scene.silence(),
+                            Err(e) => return Err(e),
                         }
                     }
-                    self.story.lines.push(op.command.text()?.to_owned());
+                    self.story.append_message(op.command.text()?);
+                    if self.story.continuation {
+                        self.story.waiting = true;
+                        self.reveal = if self.skip { u32::MAX } else { 1 };
+                        self.auto_wait = (301 - 30 * self.values[1].clamp(0, 9)) as u32;
+                    }
                     dirty = true;
                     continue;
                 }
@@ -887,17 +1299,37 @@ impl Player {
             let args = &params[..op.args.len()];
             let get = |i: usize, default: i32| args.get(i).copied().unwrap_or(default);
             if cursor.control(symbol, args)? {
+                if self.high_skip && !sub {
+                    cursor.delay = 0;
+                }
                 continue;
             }
             let text = || op.args.first().ok_or_else(invalid)?.text();
             match symbol {
                 18 => return Ok((dirty, true)),
                 21..=24 | 26..=33 | 44 | 45 | 50..=57 => {
-                    self.scene.command(symbol, args, cursor.time, pixels)?;
+                    if symbol == 32 && args.get(4) == Some(&3) {
+                        self.scene.prepare_portrait(
+                            &code[cursor.offset..],
+                            cursor.time,
+                            cursor.light,
+                        )?;
+                    }
+                    if symbol == 24 {
+                        self.system.progress.images.insert(format!(
+                            "v{:04}{}.tex",
+                            get(1, 0),
+                            get(2, 0)
+                        ));
+                    }
+                    self.scene
+                        .command(symbol, args, cursor.time, cursor.light, pixels)?;
                     dirty = true;
                 }
                 34 | 35 => {
                     self.story.lines.clear();
+                    self.story.revealed = 0;
+                    self.story.continuation = false;
                     self.story.speaker = get(0, 0);
                     self.reveal = 0;
                     dirty = true;
@@ -906,6 +1338,7 @@ impl Player {
                     let id = get(0, 0);
                     mixer.play_bgm(&format!("BGM_{id:03}"), true)?;
                     self.story.music = Some(id);
+                    self.system.progress.music.insert(id);
                     if get(2, 0) > 0 {
                         mixer.gain(None, 0, 0, false);
                     }
@@ -964,6 +1397,7 @@ impl Player {
                         .find(|p| p.file_stem().is_some_and(|s| s.eq_ignore_ascii_case(key)))
                         .ok_or(ErrorKind::NotFound)?;
                     self.movie = Some(Movie::open(&path)?);
+                    self.system.progress.movies.insert(key.to_owned());
                     for p in pixels.as_chunks_mut::<4>().0 {
                         p.copy_from_slice(&[0, 0, 0, 255]);
                     }
@@ -991,6 +1425,10 @@ impl Player {
                     .choices
                     .push(text()?.trim_matches('`').to_owned()),
                 67 => {
+                    if self.high_skip {
+                        self.high_skip = false;
+                        self.skip = false;
+                    }
                     self.story.selected = 0;
                     self.story.waiting = !self.story.choices.is_empty();
                     dirty = true;
@@ -1012,5 +1450,20 @@ impl Player {
             }
         }
         Ok((dirty, false))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Story;
+
+    #[test]
+    fn inline_wait_and_line_break_are_distinct() {
+        let mut story = Story::default();
+        story.append_message("First\\k");
+        assert!(story.continuation);
+        story.append_message("\\n<c4Second>");
+        assert!(!story.continuation);
+        assert_eq!(story.lines, ["First", "Second"]);
     }
 }

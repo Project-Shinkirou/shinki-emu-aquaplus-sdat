@@ -52,11 +52,14 @@ impl Reader<'_> {
         let key = self.name()?;
         let group = self.number()?;
         let kind = self.number()?;
+        let mut special = false;
+        let mut overrides = Vec::new();
+        let mut reward = 0;
         let (day, span, days, period, places) = if panel {
             let _rank = self.number()?;
-            let _weight = self.number()?;
-            let _condition = self.number()?;
-            let _pairs = self.list(|s| Ok((s.number()?, s.number()?)))?;
+            reward = self.number()? as i32;
+            special = self.number()? != 0;
+            overrides = self.list(|s| Ok((s.number()?, s.number()?)))?;
             (
                 self.number()?,
                 self.number()?,
@@ -73,13 +76,10 @@ impl Reader<'_> {
                 self.list(Self::number)?,
             )
         };
-        let required = if panel { Vec::new() } else { self.names()? };
+        let required = self.names()?;
         let any = self.names()?;
         let excluded = self.names()?;
         let not_all = self.names()?;
-        if panel {
-            let _extra = self.names()?;
-        }
         let actors = self.list(Self::number)?;
         let conditions = self.list(Self::expression)?;
         let conflicts = if panel {
@@ -125,6 +125,9 @@ impl Reader<'_> {
             let _movie = self.name()?;
         }
         Ok(Event {
+            special,
+            reward,
+            overrides,
             enabled,
             key,
             group,
@@ -158,18 +161,22 @@ impl Reader<'_> {
     }
 }
 
-enum Target {
+pub(super) enum Target {
     Register(usize),
     Completed(String),
 }
-struct Expression {
-    target: Target,
-    op: u32,
-    source: u32,
-    values: Vec<u32>,
+pub(super) struct Expression {
+    pub target: Target,
+    pub op: u32,
+    pub source: u32,
+    pub values: Vec<u32>,
 }
 
+#[derive(Default)]
 pub(super) struct Event {
+    pub special: bool,
+    pub reward: i32,
+    pub overrides: Vec<(u32, u32)>,
     pub enabled: bool,
     pub key: String,
     pub group: u32,
@@ -200,6 +207,23 @@ pub(super) struct Event {
     repeat: bool,
     reset: Vec<String>,
 }
+impl Event {
+    // Ending flags come from the event's assignment, not an event-name list.
+    // New game keeps the seven primary clear flags and the alternate flag 173.
+    pub fn clear_register(&self) -> Option<usize> {
+        if self.transition != 4 {
+            return None;
+        }
+        self.changes.iter().find_map(|e| match e.target {
+            Target::Register(n @ (165..=168 | 170..=173))
+                if e.op == 2 && e.values.first() == Some(&1) =>
+            {
+                Some(n)
+            }
+            _ => None,
+        })
+    }
+}
 
 pub(super) fn parse(data: &[u8], panel: bool) -> Result<Vec<Event>> {
     let (body, mut trailer) = data
@@ -229,10 +253,16 @@ pub(super) struct State {
     pub schedule: HashMap<String, (u32, u32, u32, u32)>,
 }
 impl State {
-    fn register(&self, id: usize) -> i32 {
+    pub fn register(&self, id: usize) -> i32 {
         self.registers.get(&id).copied().unwrap_or(0)
     }
     pub fn set_day(&mut self, day: u32, period: u32) {
+        // The weekly conversation budget starts on November 6.
+        if day.saturating_sub(5) / 7 > self.day.saturating_sub(5) / 7 {
+            for index in 190..=198 {
+                self.registers.remove(&index);
+            }
+        }
         for id in 97..=105 {
             if let Some(n) = self.registers.get_mut(&id) {
                 *n = (*n + self.day as i32 - day as i32).max(0);
@@ -241,7 +271,18 @@ impl State {
         self.day = day;
         self.period = period;
     }
-    fn condition(&self, expr: &Expression) -> bool {
+    pub fn begin_conversation(&mut self, actor: usize) {
+        let mask = self.register(156 + actor) as u32 >> 16;
+        self.registers.insert(156 + actor, mask as i32);
+        *self.registers.entry(190 + actor).or_default() += 1;
+    }
+
+    pub fn award_topic(&mut self, panel: &Event) {
+        let index = 111 + panel.group as usize * 5 + panel.kind as usize;
+        let points = self.registers.entry(index).or_default();
+        *points = points.saturating_add(panel.reward).max(0);
+    }
+    pub fn condition(&self, expr: &Expression) -> bool {
         let relative = matches!(expr.target, Target::Completed(_));
         let mut lhs = match &expr.target {
             Target::Register(n) => self.register(*n),
@@ -299,17 +340,21 @@ impl State {
             && (event.not_all.is_empty() || !event.not_all.iter().all(seen))
             && event.conditions.iter().all(|e| self.condition(e))
             && event.conflicts.iter().all(|&(actor, offset)| {
-                actor == 14
-                    || !self.schedule.values().any(|&(start, len, slot, who)| {
-                        who == actor
-                            && if offset == 0 {
-                                slot == self.period
-                                    && start >= self.day
-                                    && start < self.day.saturating_add(len)
-                            } else {
-                                start == self.day.wrapping_add(offset)
-                            }
+                if actor == 14 {
+                    return true;
+                }
+                let mut appointments = self.schedule.values().filter(|entry| entry.3 == actor);
+                if offset == 0 {
+                    // A zero displacement requires a current appointment.
+                    // Future-day checks instead require a free date.
+                    appointments.any(|&(start, len, slot, _)| {
+                        slot == self.period
+                            && start >= self.day
+                            && start < self.day.saturating_add(len)
                     })
+                } else {
+                    !appointments.any(|entry| entry.0 == self.day.wrapping_add(offset))
+                }
             })
             && (direct || event.previous.is_empty() || event.previous.contains(&self.previous))
     }
@@ -370,5 +415,68 @@ impl State {
         if event.transition == 2 {
             self.set_day(event.jump_day, event.jump_period);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn same_day_appointment_is_required_but_future_conflict_is_excluded() {
+        let mut state = State::default();
+        let mut event = Event {
+            enabled: true,
+            key: "visit".into(),
+            period: 3,
+            conflicts: vec![(15, 0)],
+            ..Event::default()
+        };
+        assert!(!state.eligible(&event, true));
+        state.schedule("visit", 0, 0, 1, 15);
+        assert!(state.eligible(&event, true));
+        event.conflicts = vec![(15, 1)];
+        assert!(state.eligible(&event, true));
+        state.schedule("tomorrow", 1, 0, 1, 15);
+        assert!(!state.eligible(&event, true));
+    }
+
+    #[test]
+    fn effect_and_choice_state_survive_calendar_jump() {
+        let mut state = State::default();
+        let event = Event {
+            key: "first".into(),
+            changes: vec![Expression {
+                target: Target::Register(3),
+                op: 2,
+                source: 2,
+                values: vec![4],
+            }],
+            transition: 2,
+            jump_day: 3,
+            jump_period: 1,
+            after: 3,
+            ..Event::default()
+        };
+        state.finish(&event);
+        let target = Event {
+            enabled: true,
+            key: "second".into(),
+            day: 3,
+            days: 4,
+            span: 1,
+            period: 1,
+            required: vec!["first".into()],
+            conditions: vec![Expression {
+                target: Target::Register(3),
+                op: 4,
+                source: 2,
+                values: vec![4],
+            }],
+            ..Event::default()
+        };
+        assert!(state.eligible(&target, false));
+        state.set_day(4, 1);
+        assert!(!state.eligible(&target, false));
     }
 }

@@ -1,10 +1,15 @@
+mod boot;
+mod calendar;
 mod catalog;
 pub(crate) mod edition;
+mod extras;
 mod options;
 pub(crate) mod player;
 mod scene;
 mod slots;
 mod title;
+mod toolbar;
+mod wardrobe;
 use super::{invalid, Pack, Result};
 use std::collections::HashMap;
 

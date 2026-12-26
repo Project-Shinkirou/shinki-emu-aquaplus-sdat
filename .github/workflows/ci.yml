@@ -1,4 +1,4 @@
-name: AQUAPLUS SDAT core
+name: shinki-emu-aquaplus-sdat
 
 on:
   pull_request:
@@ -58,7 +58,7 @@ jobs:
       target: ${{ matrix.target }}
       mode: ${{ matrix.mode }}
       plugin-id: shinki.emu.aquaplus-sdat
-      producer: aquaplus-sdat
+      producer: shinki-emu-aquaplus-sdat
       version: ${{ needs.plan.outputs.version }}
       upload: ${{ github.ref_type == 'tag' }}
 
@@ -103,7 +103,7 @@ jobs:
           set -euo pipefail
           tools=corekit/tools/core-ci
           target=(--plugin-id "$PLUGIN" --target "$TARGET")
-          build=(--source producer --producer aquaplus-sdat --library-package aquaplus-sdat --cargo-messages input/cargo.jsonl "${target[@]}")
+          build=(--source producer --producer shinki-emu-aquaplus-sdat --library-package shinki-emu-aquaplus-sdat --cargo-messages input/cargo.jsonl "${target[@]}")
           python producer/.shinki/core-ci.py --target "$TARGET" --mode signed-input --out input
           cargo install cargo-about --version 0.9.3 --locked --features cli --bin cargo-about
           cargo run --locked --manifest-path corekit/Cargo.toml -p shinki-emu-core-closure -- \

@@ -34,10 +34,10 @@ impl Game {
     }
     pub fn open(root: &Path, data: Option<&Path>) -> Result<Self> {
         let edition = Edition::load(root)?;
-        let mut mixer = Mixer::open(root)?;
+        let mixer = Edition::mixer(root)?;
         let mut pixels = vec![0; W * H * 4];
         let mut player = Player::open(root, edition, data)?;
-        player.start(&mut pixels, &mut mixer)?;
+        player.boot(&mut pixels)?;
         Ok(Self {
             player,
             mixer,

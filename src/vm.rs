@@ -66,3 +66,35 @@ impl Token<'_> {
         std::str::from_utf8(bytes).map_err(|_| invalid())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncated_argument_does_not_advance_the_cursor() {
+        let mut cursor = Cursor::default();
+        assert!(cursor.fetch(&[19, 1, 0, 42, 0, 0]).is_err());
+        assert_eq!(cursor.offset, 0);
+        let wait = cursor.fetch(&[19, 1, 0, 42, 0, 0, 0]).unwrap().unwrap();
+        assert_eq!(wait.args, [Token::Integer(42)]);
+    }
+
+    #[test]
+    fn loops_resume_at_the_first_body_instruction_after_restore() {
+        let mut cursor = Cursor {
+            offset: 7,
+            ..Cursor::default()
+        };
+        cursor.control(63, &[1]).unwrap();
+        cursor.offset = 16;
+        cursor.control(64, &[]).unwrap();
+        let mut restored: Cursor =
+            serde_json::from_slice(&serde_json::to_vec(&cursor).unwrap()).unwrap();
+        assert_eq!(restored.offset, 7);
+        restored.offset = 16;
+        restored.control(64, &[]).unwrap();
+        assert_eq!(restored.offset, 16);
+        assert!(restored.control(64, &[]).is_err());
+    }
+}

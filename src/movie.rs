@@ -1,3 +1,4 @@
+mod visual;
 use crate::graphics::{H, W};
 use shinki_emu_sdk::{
     video::{
@@ -19,7 +20,35 @@ const RATE: u32 = 48_000;
 const BATCH: usize = 8;
 const PCM_BYTES: usize = 32 * 1024;
 
-pub(crate) struct Movie {
+pub(crate) struct Movie(Backend);
+enum Backend {
+    Platform(Box<PlatformMovie>),
+    Visual(Box<visual::Visual>),
+}
+impl Movie {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        if let Some(visual) = visual::Visual::open(path)? {
+            return Ok(Self(Backend::Visual(Box::new(visual))));
+        }
+        Ok(Self(Backend::Platform(Box::new(PlatformMovie::open(
+            path,
+        )?))))
+    }
+    pub fn advance(&mut self, frames: u32, pixels: &mut [u8]) -> io::Result<bool> {
+        match &mut self.0 {
+            Backend::Platform(movie) => movie.advance(frames, pixels),
+            Backend::Visual(movie) => movie.advance(frames, pixels),
+        }
+    }
+    pub fn audio(&mut self, stereo: &mut [f32]) {
+        match &mut self.0 {
+            Backend::Platform(movie) => movie.audio(stereo),
+            Backend::Visual(movie) => movie.audio(stereo),
+        }
+    }
+}
+
+struct PlatformMovie {
     // The SDK worker cancels outstanding work and joins its thread on drop.
     worker: VideoDecoderWorker,
     video: VecDeque<DecodedMediaPacket>,
@@ -31,7 +60,7 @@ pub(crate) struct Movie {
     end_us: u64,
 }
 
-impl Movie {
+impl PlatformMovie {
     pub fn open(path: &Path) -> io::Result<Self> {
         let mut input = File::open(path)?;
         let size = input.metadata()?.len();

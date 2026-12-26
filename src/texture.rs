@@ -29,8 +29,10 @@ impl<'a> Texture<'a> {
         let body = take(&mut header, len)?;
         let pixels = if let Some(stream) = body.strip_prefix(b"LZ77") {
             Cow::Owned(expand(stream, expected)?)
-        } else if body.len() == expected {
-            Cow::Borrowed(body)
+        } else if body.len() >= expected {
+            // Uncompressed font sheets include trailing storage beyond the
+            // raster. The native uploader uses the declared width and height.
+            Cow::Borrowed(&body[..expected])
         } else {
             return Err(invalid());
         };
@@ -80,4 +82,35 @@ pub(crate) fn expand(mut stream: &[u8], expected: usize) -> Result<Vec<u8>> {
         return Err(invalid());
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn raw_font_sheet_separates_pixels_from_padding() {
+        let mut data = b"Texture             ".to_vec();
+        for n in [88_u32, 0x4000, 0x08100000, 48, 0x10001] {
+            data.extend(n.to_le_bytes());
+        }
+        data.extend([21, 8, 13, 255]);
+        data.resize(88, 0);
+        assert_eq!(
+            Texture::read(&data).unwrap().pixels.as_ref(),
+            &[21, 8, 13, 255]
+        );
+        data[36..38].copy_from_slice(&13_u16.to_le_bytes());
+        assert!(Texture::read(&data).is_err());
+    }
+
+    #[test]
+    fn overlapping_run_cannot_cross_the_declared_output() {
+        let mut stream = vec![6, 0, 0, 0, 2, 0, 0, 0, 17, 0, 0, 0, 0x40, b'X', 1, 2];
+        assert_eq!(expand(&stream, 6).unwrap(), b"XXXXXX");
+        stream[15] = 3;
+        assert!(expand(&stream, 6).is_err());
+        stream[14] = 0;
+        assert!(expand(&stream, 6).is_err());
+    }
 }

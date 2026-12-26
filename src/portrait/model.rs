@@ -121,6 +121,7 @@ impl Surface {
 }
 
 struct Layer {
+    id: u32,
     surface: usize,
     index: usize,
     region: Region,
@@ -222,14 +223,6 @@ impl Model {
                     surfaces.push(Surface::new(mesh, group, &geometry.points, &controls));
                     surfaces.len() - 1
                 });
-            layers.push(Layer {
-                surface,
-                index,
-                region,
-                shade: int(layer, 24) != 0,
-                opacity: 0.0,
-                eye: None,
-            });
             if id == 0 {
                 // Sclera and iris sheets use a quarter-scale local canvas
                 // centered on the two eye anchors preceding the controls.
@@ -242,6 +235,7 @@ impl Model {
                         *v = float(header, 4816 + eye * 8 + (i & 1) * 4) + (*v - 0.5) * 0.25;
                     }
                     layers.push(Layer {
+                        id: u32::MAX,
                         surface,
                         index,
                         region,
@@ -251,6 +245,15 @@ impl Model {
                     });
                 }
             }
+            layers.push(Layer {
+                id: id as u32,
+                surface,
+                index,
+                region,
+                shade: int(layer, 24) != 0,
+                opacity: 0.0,
+                eye: None,
+            });
         }
         Ok(Self {
             height,
@@ -299,9 +302,14 @@ impl Model {
         }
     }
 
-    pub fn draw(&self, atlas: &Atlas, pixels: &mut [u8]) {
+    pub fn draw(&self, atlas: &Atlas, pixels: &mut [u8], mouth: Option<u32>) {
         for layer in &self.layers {
-            if layer.opacity <= 0.0 {
+            let opacity = if Some(layer.id) == mouth {
+                1.0
+            } else {
+                layer.opacity
+            };
+            if opacity <= 0.0 {
                 continue;
             }
             let surface = &self.surfaces[layer.surface];
@@ -310,7 +318,7 @@ impl Model {
                 atlas,
                 pixels,
                 layer.region,
-                layer.opacity,
+                opacity,
                 &mesh.points,
                 &surface.positions,
                 &mesh.triangles,

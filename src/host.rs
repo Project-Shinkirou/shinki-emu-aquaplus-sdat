@@ -37,7 +37,7 @@ const SURFACE: abi::SurfaceInfo = abi::SurfaceInfo {
     stride: W as u64 * 4,
 };
 const FORMAT: abi::Bytes = abi::Bytes::from_static(b"aquaplus-sdat");
-const NAME: abi::Bytes = abi::Bytes::from_static(b"AQUAPLUS SDAT");
+const NAME: abi::Bytes = abi::Bytes::from_static(b"shinki-emu-aquaplus-sdat");
 const VERSION: &str = match option_env!("SHINKI_EMU_PRODUCT_VERSION") {
     Some(version) => version,
     None => env!("CARGO_PKG_VERSION"),
@@ -83,7 +83,11 @@ fn io_failure(error: io::Error) -> Failure {
 }
 
 fn panicked() -> Failure {
-    Failure::new(abi::PANICKED, "SDAT_PANIC", "AQUAPLUS SDAT panicked")
+    Failure::new(
+        abi::PANICKED,
+        "SDAT_PANIC",
+        "shinki-emu-aquaplus-sdat panicked",
+    )
 }
 
 fn cancelled() -> Failure {
@@ -134,7 +138,7 @@ unsafe extern "C" fn describe(out: *mut abi::Descriptor, error: *mut abi::Error)
                 configuration: ptr::null(),
                 configuration_count: 0,
                 display_name: NAME,
-                family_name: NAME,
+                family_name: FORMAT,
                 render: abi::RenderExtentSupport::default(),
             });
         }
@@ -287,8 +291,8 @@ impl Shared {
         let mut paused = false;
         let mut elapsed_ns = 0u64;
         let mut generation = game.generation();
-        let mut mixed = 0u64;
-        let mut pcm = Vec::with_capacity(960);
+        const QUEUE_FRAMES: u64 = 1920;
+        let mut pcm = Vec::with_capacity(QUEUE_FRAMES as usize * 2);
         while let Some(tick) = pump.next_tick(|| self.services.is_cancelled()) {
             let input = match &tick.command {
                 Some(Command::Pause(value)) => {
@@ -328,20 +332,20 @@ impl Shared {
                 frame.generation = generation;
                 frame.timestamp_ns = elapsed_ns;
             }
-            // Convert absolute time so frequent input does not lose fractional samples.
-            let due = (u128::from(elapsed_ns) * 48_000 / 1_000_000_000) as u64;
-            while mixed < due {
-                if self.services.is_cancelled() {
-                    return Ok(());
-                }
-                let frames = (due - mixed).min(480);
+            // Refill from the device clock. Replaying elapsed wall time after
+            // a slow asset load adds an unbounded debt of blocking writes.
+            let progress = self.sink.progress()?;
+            let queued = progress
+                .accepted_frames
+                .saturating_sub(progress.played_frames);
+            let frames = QUEUE_FRAMES.saturating_sub(queued);
+            if frames >= 480 {
                 pcm.resize(frames as usize * 2, 0.0);
                 game.audio(&mut pcm);
                 let Some(recycled) = self.sink.write(pcm)? else {
                     return Ok(());
                 };
                 pcm = recycled;
-                mixed += frames;
             }
         }
         Ok(())
@@ -508,7 +512,12 @@ unsafe extern "C" fn input(
     boundary(error, || {
         let session = unsafe { session(handle) }?;
         let source = unsafe { abi::borrowed_array(events, count, 256) }.map_err(invalid)?;
-        if source.is_empty() {
+        if source.iter().all(|e| match e.kind {
+            abi::INPUT_KEY => e.pressed == 0 || e.repeat != 0,
+            abi::INPUT_POINTER_BUTTON => e.pressed == 0,
+            abi::INPUT_POINTER_MOVE => false,
+            _ => true,
+        }) {
             return Ok(());
         }
         let batch = unsafe { InputBatch::copy(source, session.shared.services.session) }?;

@@ -1,8 +1,9 @@
 use super::{
+    calendar::Calendar,
     catalog::{parse, Event},
     Scripts,
 };
-use crate::{invalid, Result};
+use crate::{audio::Mixer, invalid, portrait::Portraits, Archive, Result};
 use std::{
     fs,
     io::ErrorKind,
@@ -14,9 +15,29 @@ pub(crate) struct Edition {
     pub scripts: Vec<u8>,
     pub(super) events: Vec<Event>,
     pub(super) panels: Vec<Event>,
+    pub(super) calendar: Calendar,
 }
 
 impl Edition {
+    pub fn mixer(root: &Path) -> Result<Mixer> {
+        let data = root.join("Data");
+        let pack = |name: &str| Archive::open(&data.join(name));
+        Ok(Mixer::new(
+            pack("BGM.pck")?,
+            vec![pack("Game/Voice.pck")?, pack("SPVoice.pck")?],
+            vec![pack("Game/SE.pck")?, pack("SystemSE.pck")?],
+        ))
+    }
+
+    pub(super) fn portraits(root: &Path) -> Result<Portraits> {
+        let game = root.join("Data/Game");
+        Portraits::new(
+            Archive::open(&game.join("MP/C.pck"))?,
+            &fs::read(game.join("MP/AnimeTable.bin"))?,
+            Archive::open(&game.join("LipSync.pck"))?,
+        )
+    }
+
     pub fn load(root: &Path) -> Result<Self> {
         let game = root.join("Data/Game");
         let mut dirs = Vec::new();
@@ -44,6 +65,7 @@ impl Edition {
             }
         }
         Ok(Self {
+            calendar: Calendar::open(root, &panels)?,
             dir,
             scripts,
             events,

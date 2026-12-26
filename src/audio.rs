@@ -3,7 +3,6 @@ use ogg::reading::PacketReader;
 use opus_decoder::OpusDecoder;
 use std::collections::BTreeMap;
 use std::io::{self, Cursor, ErrorKind, SeekFrom};
-use std::path::Path;
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Bus {
@@ -14,33 +13,30 @@ enum Bus {
 
 pub struct Mixer {
     music: Archive,
-    voice: Archive,
-    special_voice: Archive,
-    effects: Archive,
-    system_effects: Archive,
+    voice: Vec<Archive>,
+    effects: Vec<Archive>,
     tracks: BTreeMap<Bus, Track>,
     pub levels: [f32; 3],
+    paused: bool,
 }
 
 impl Mixer {
-    pub fn open(root: &Path) -> io::Result<Self> {
-        let data = root.join("Data");
-        Ok(Self {
-            music: Archive::open(&data.join("BGM.pck"))?,
-            voice: Archive::open(&data.join("Game/Voice.pck"))?,
-            special_voice: Archive::open(&data.join("SPVoice.pck"))?,
-            effects: Archive::open(&data.join("Game/SE.pck"))?,
-            system_effects: Archive::open(&data.join("SystemSE.pck"))?,
+    pub fn new(music: Archive, voice: Vec<Archive>, effects: Vec<Archive>) -> Self {
+        Self {
+            music,
+            voice,
+            effects,
             tracks: BTreeMap::new(),
             levels: [1.0; 3],
-        })
+            paused: false,
+        }
     }
 
     fn play(&mut self, bus: Bus, name: &str, looping: bool) -> io::Result<()> {
-        let (primary, secondary, ext) = match bus {
-            Bus::Music => (&mut self.music, None, "bgm"),
-            Bus::Voice => (&mut self.voice, Some(&mut self.special_voice), "voice"),
-            Bus::Effect(_) => (&mut self.effects, Some(&mut self.system_effects), "se"),
+        let (archives, ext): (&mut [Archive], _) = match bus {
+            Bus::Music => (std::slice::from_mut(&mut self.music), "bgm"),
+            Bus::Voice => (&mut self.voice, "voice"),
+            Bus::Effect(_) => (&mut self.effects, "se"),
         };
         let filename;
         let name = if name.contains('.') {
@@ -49,16 +45,27 @@ impl Mixer {
             filename = format!("{name}.{ext}");
             &filename
         };
-        let bytes = match (primary.read(name), secondary) {
-            (Err(e), Some(other)) if e.kind() == ErrorKind::NotFound => other.read(name)?,
-            (result, _) => result?,
-        };
+        let bytes = archives
+            .iter_mut()
+            .find_map(|archive| match archive.read(name) {
+                Err(e) if e.kind() == ErrorKind::NotFound => None,
+                other => Some(other),
+            })
+            .ok_or_else(|| io::Error::new(ErrorKind::NotFound, name.to_owned()))??;
         let track = Track::open(bytes, looping)?;
         self.tracks.insert(bus, track);
         Ok(())
     }
 
+    pub fn pause_bgm(&mut self, paused: bool) {
+        self.paused = paused;
+    }
+    pub fn bgm_playing(&self) -> bool {
+        self.tracks.contains_key(&Bus::Music)
+    }
+
     pub fn play_bgm(&mut self, name: &str, looping: bool) -> io::Result<()> {
+        self.paused = false;
         self.play(Bus::Music, name, looping)
     }
 
@@ -106,6 +113,9 @@ impl Mixer {
     pub fn render(&mut self, stereo: &mut [f32]) {
         stereo.fill(0.0);
         self.tracks.retain(|bus, track| {
+            if self.paused && *bus == Bus::Music {
+                return true;
+            }
             let level = self.levels[match bus {
                 Bus::Music => 0,
                 Bus::Effect(_) => 1,

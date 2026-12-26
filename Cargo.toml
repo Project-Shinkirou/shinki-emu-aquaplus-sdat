@@ -1,5 +1,5 @@
 [package]
-name = "aquaplus-sdat"
+name = "shinki-emu-aquaplus-sdat"
 version = "0.1.0"
 edition = "2021"
 publish = false
@@ -10,8 +10,12 @@ name = "shinki_emu_aquaplus_sdat"
 crate-type = ["rlib", "cdylib"]
 
 [dependencies]
+object = { version = "0.40", default-features = false, features = ["read_core", "pe"] }
 ogg = "0.9"
 opus-decoder = "0.1"
+oxideav-aac = "0.2.0"
+oxideav-mpeg4video = "0.1.12"
+symphonia = { version = "0.6.1", default-features = false, features = ["isomp4"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 shinki-emu-abi = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "d6606c3ba475ada1dc6947c883eb70a29b8c57e4" }

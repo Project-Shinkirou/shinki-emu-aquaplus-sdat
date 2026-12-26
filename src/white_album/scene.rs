@@ -1,11 +1,14 @@
+use super::wardrobe;
+
 use crate::{
     graphics::{Image, H, W},
     invalid,
     portrait::Portraits,
-    Archive, Result,
+    Archive, Instruction, Result, Token,
 };
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use wardrobe::{Context, Lighting, Palettes};
 
 #[derive(Default, Clone, Serialize, Deserialize)]
 struct Motion {
@@ -37,6 +40,8 @@ impl Motion {
 #[derive(Default, Clone, Serialize, Deserialize)]
 pub(super) struct SceneState {
     background: String,
+    #[serde(default)]
+    light: i32,
     cut: String,
     actors: [Option<(Vec<i32>, i32)>; 2],
     x: Motion,
@@ -51,12 +56,20 @@ pub(super) struct SceneState {
     sigh: bool,
     clock: u32,
     shake: [i32; 4],
+    #[serde(default)]
+    context: Context,
+    #[serde(default)]
+    actor_lights: [Option<Lighting>; 2],
+    #[serde(default)]
+    bg_palette: Option<String>,
 }
 pub(super) struct Scene {
     pub state: SceneState,
     backgrounds: Archive,
     masks: Archive,
     portraits: Portraits,
+    palettes: Palettes,
+    prepared: Option<(i32, Lighting)>,
     bg: Option<Image>,
     cut: Option<Image>,
     fade: Motion,
@@ -64,12 +77,14 @@ pub(super) struct Scene {
     mask: Option<Image>,
 }
 impl Scene {
-    pub fn open(root: &Path) -> Result<Self> {
+    pub fn open(root: &Path, tint: [u8; 768]) -> Result<Self> {
         Ok(Self {
             state: SceneState::default(),
             backgrounds: Archive::open(&root.join("Data/Game/BG.pck"))?,
             masks: Archive::open(&root.join("Data/PatternFade.pck"))?,
-            portraits: Portraits::open(root)?,
+            portraits: super::edition::Edition::portraits(root)?,
+            palettes: Palettes::open(root, tint)?,
+            prepared: None,
             bg: None,
             cut: None,
             fade: Motion::default(),
@@ -78,9 +93,19 @@ impl Scene {
         })
     }
     pub fn restore(&mut self, state: SceneState) -> Result<()> {
+        self.portraits.silence();
         self.portraits.hide(-1);
-        for (args, time) in state.actors.iter().flatten() {
-            self.portraits.show(args, *time)?;
+        self.prepared = None;
+        for (slot, actor) in state.actors.iter().enumerate() {
+            let Some((args, time)) = actor else { continue };
+            let light = state.actor_lights[slot]
+                .as_ref()
+                .cloned()
+                .unwrap_or_else(|| self.palettes.select(&state.background, *time, state.light));
+            self.portraits
+                .show(slot, wardrobe::pose(args)?, true, |pixels| {
+                    self.palettes.apply(pixels, &light)
+                })?;
         }
         let mut load = |name: &str| {
             if name.is_empty() {
@@ -91,13 +116,72 @@ impl Scene {
         };
         self.bg = load(&state.background)?;
         self.cut = load(&state.cut)?;
+        if let Some(img) = &mut self.bg {
+            self.palettes.apply(
+                &mut img.rgba,
+                &Lighting {
+                    palette: state.bg_palette.clone(),
+                    mode: state.light,
+                },
+            );
+        }
         self.fade = Motion::default();
         self.mask = None;
         self.previous.clear();
         self.state = state;
         Ok(())
     }
-    pub fn command(&mut self, op: u8, args: &[i32], time: i32, pixels: &[u8]) -> Result<()> {
+    pub fn speak(&mut self, mask: i32, key: &str) -> Result<()> {
+        self.portraits.speak(mask, key)
+    }
+    pub fn silence(&mut self) {
+        self.portraits.silence();
+    }
+    pub fn set_context(&mut self, day: u32, place: Option<u32>, overrides: &[(u32, u32)]) {
+        self.state.context = Context::new(day, place, overrides);
+    }
+
+    // Mode 3 stages the actor for the next background or C command.
+    pub fn prepare_portrait(
+        &mut self,
+        mut code: &[u8],
+        mut time: i32,
+        mut light: i32,
+    ) -> Result<()> {
+        let mut background = None;
+        while !code.is_empty() {
+            let op = Instruction::read(&mut code)?;
+            let arg = |i: usize| match op.args.get(i) {
+                Some(Token::Integer(n)) => Ok(*n),
+                None => Ok(0),
+                _ => Err(invalid()),
+            };
+            match op.command {
+                Token::Symbol(32) => break,
+                Token::Symbol(22 | 23) => {
+                    background = Some(format!("s{:02}{time}{}.tex", arg(1)?, arg(2)?));
+                    break;
+                }
+                Token::Symbol(48) => {
+                    time = arg(0)?;
+                    light = arg(1)?;
+                }
+                _ => (),
+            }
+        }
+        let name = background.as_deref().unwrap_or(&self.state.background);
+        self.prepared = Some((time, self.palettes.select(name, time, light)));
+        Ok(())
+    }
+
+    pub fn command(
+        &mut self,
+        op: u8,
+        args: &[i32],
+        time: i32,
+        light: i32,
+        pixels: &[u8],
+    ) -> Result<()> {
         let get = |i: usize, default: i32| args.get(i).copied().unwrap_or(default);
         let s = &mut self.state;
         match op {
@@ -125,7 +209,24 @@ impl Scene {
                 }
                 self.fade = Motion::default();
                 self.fade.set(1.0, duration);
-                self.bg = Some(Image::load(&self.backgrounds.read(&name)?)?);
+                let mut image = Image::load(&self.backgrounds.read(&name)?)?;
+                let lighting = if get(10, 0) == 1 {
+                    self.palettes.select(&name, time, light)
+                } else {
+                    Lighting {
+                        palette: None,
+                        mode: light,
+                    }
+                };
+                self.palettes.apply(&mut image.rgba, &lighting);
+                s.bg_palette = lighting.palette;
+                if op != 23 {
+                    self.portraits.hide(-1);
+                    s.actors = [None, None];
+                    s.actor_lights = [None, None];
+                }
+                s.light = light;
+                self.bg = Some(image);
                 s.background = name;
                 s.x.set(get(4, 0) as f32 * 1.5, 0);
                 s.y.set(get(5, 0) as f32 * 1.5, 0);
@@ -157,9 +258,24 @@ impl Scene {
                 self.cut = None;
             }
             32 => {
-                self.portraits.show(args, time)?;
-                let slot = get(3, 0) as usize;
-                *s.actors.get_mut(slot).ok_or_else(invalid)? = Some((args.to_vec(), time));
+                let &[mask, code, _, slot, ..] = args else {
+                    return Err(invalid());
+                };
+                let slot = slot as usize;
+                let actor = s.actors.get_mut(slot).ok_or_else(invalid)?;
+                let mut resolved = args.to_vec();
+                resolved[1] = s.context.resolve(mask, code)?;
+                let (time, lighting) = self
+                    .prepared
+                    .take()
+                    .unwrap_or_else(|| (time, self.palettes.select(&s.background, time, light)));
+                let recolor = s.actor_lights[slot].as_ref() != Some(&lighting);
+                self.portraits
+                    .show(slot, wardrobe::pose(&resolved)?, recolor, |pixels| {
+                        self.palettes.apply(pixels, &lighting)
+                    })?;
+                *actor = Some((resolved, time));
+                s.actor_lights[slot] = Some(lighting);
             }
             33 => {
                 let mask = get(0, -1);
@@ -212,15 +328,25 @@ impl Scene {
             dy += angle.cos() * offset;
         }
         if let Some(img) = &self.bg {
-            if img.w == W
-                && img.h == H
-                && dx == 0.0
-                && dy == 0.0
+            // Background Parts use a top-left pivot. Pan coordinates name
+            // the viewport origin, including on tall, scrolling CGs.
+            if dx >= 0.0
+                && dy >= 0.0
+                && dx + W as f32 <= img.w as f32
+                && dy + H as f32 <= img.h as f32
                 && s.zx.value() == 100.0
                 && s.zy.value() == 100.0
                 && s.rotation.value() == 0.0
             {
-                pixels.copy_from_slice(&img.rgba);
+                let origin = (dy as usize * img.w + dx as usize) * 4;
+                if img.w == W {
+                    pixels.copy_from_slice(&img.rgba[origin..origin + W * H * 4]);
+                } else {
+                    for (j, row) in pixels.as_chunks_mut::<{ W * 4 }>().0.iter_mut().enumerate() {
+                        let start = origin + j * img.w * 4;
+                        row.copy_from_slice(&img.rgba[start..start + W * 4]);
+                    }
+                }
             } else {
                 let (sn, cs) = s.rotation.value().to_radians().sin_cos();
                 let sx = 100.0 / s.zx.value().max(1.0);
@@ -229,11 +355,9 @@ impl Scene {
                     let y = j as f32 - 540.0;
                     for (i, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
                         let x = i as f32 - 960.0;
-                        let u = ((x * cs - y * sn) * sx + img.w as f32 * 0.5 - dx)
-                            .clamp(0.0, (img.w - 1) as f32)
+                        let u = ((x * cs - y * sn) * sx + 960.0 + dx).clamp(0.0, (img.w - 1) as f32)
                             as usize;
-                        let v = ((x * sn + y * cs) * sy + img.h as f32 * 0.5 - dy)
-                            .clamp(0.0, (img.h - 1) as f32)
+                        let v = ((x * sn + y * cs) * sy + 540.0 + dy).clamp(0.0, (img.h - 1) as f32)
                             as usize;
                         let k = (v * img.w + u) * 4;
                         p.copy_from_slice(&img.rgba[k..k + 4]);

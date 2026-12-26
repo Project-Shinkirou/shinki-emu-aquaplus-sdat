@@ -59,19 +59,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
-name = "aquaplus-sdat"
-version = "0.1.0"
-dependencies = [
- "ogg",
- "opus-decoder",
- "serde",
- "serde_json",
- "shinki-emu-abi",
- "shinki-emu-build",
- "shinki-emu-sdk",
-]
-
-[[package]]
 name = "arrayvec"
 version = "0.7.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1479,6 +1466,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "87951d615e539b79093477ecd12fd25e8870d41a7f842dfb76bbda747f971117"
 
 [[package]]
+name = "oxideav-aac"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1aada053038f3d2c850df5a032f5faaa698f681e7163346d47368d116c0175d"
+dependencies = [
+ "oxideav-core",
+]
+
+[[package]]
 name = "oxideav-core"
 version = "0.1.44"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1487,6 +1483,15 @@ dependencies = [
  "bytemuck",
  "serde_json",
  "thiserror",
+]
+
+[[package]]
+name = "oxideav-mpeg4video"
+version = "0.1.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0bbd1e80eac50659e198e43f07040425902b3ea028b4a798b648d515b8e5a6cd"
+dependencies = [
+ "oxideav-core",
 ]
 
 [[package]]
@@ -2355,6 +2360,23 @@ dependencies = [
 name = "shinki-emu-abi"
 version = "0.1.0"
 source = "git+https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit?rev=d6606c3ba475ada1dc6947c883eb70a29b8c57e4#d6606c3ba475ada1dc6947c883eb70a29b8c57e4"
+
+[[package]]
+name = "shinki-emu-aquaplus-sdat"
+version = "0.1.0"
+dependencies = [
+ "object",
+ "ogg",
+ "opus-decoder",
+ "oxideav-aac",
+ "oxideav-mpeg4video",
+ "serde",
+ "serde_json",
+ "shinki-emu-abi",
+ "shinki-emu-build",
+ "shinki-emu-sdk",
+ "symphonia",
+]
 
 [[package]]
 name = "shinki-emu-build"

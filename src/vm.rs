@@ -1,0 +1,68 @@
+use crate::{invalid, Instruction, Result, Token};
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(crate) struct Cursor {
+    pub name: String,
+    pub offset: usize,
+    pub delay: u32,
+    pub time: i32,
+    pub light: i32,
+    repeat: Option<(usize, i32)>,
+}
+
+impl Cursor {
+    pub fn new(name: String) -> Self {
+        Self {
+            name,
+            ..Self::default()
+        }
+    }
+    pub fn tick(&mut self, frames: u32) {
+        self.delay = self.delay.saturating_sub(frames);
+    }
+    pub fn fetch<'a>(&mut self, code: &'a [u8]) -> Result<Option<Instruction<'a>>> {
+        let mut src = code.get(self.offset..).ok_or_else(invalid)?;
+        if src.is_empty() {
+            return Ok(None);
+        }
+        let op = Instruction::read(&mut src)?;
+        self.offset = code.len() - src.len();
+        Ok(Some(op))
+    }
+    pub fn control(&mut self, op: u8, args: &[i32]) -> Result<bool> {
+        match op {
+            // The loader converts Start and Run to the internal separator.
+            17 | 20 => (),
+            19 => {
+                self.delay = (*args.first().ok_or_else(invalid)?)
+                    .try_into()
+                    .map_err(|_| invalid())?
+            }
+            48 => {
+                self.time = args.first().copied().unwrap_or(0);
+                self.light = args.get(1).copied().unwrap_or(0);
+            }
+            63 => self.repeat = Some((self.offset, *args.first().ok_or_else(invalid)?)),
+            64 => {
+                let (target, left) = self.repeat.ok_or_else(invalid)?;
+                if left == 0 {
+                    self.repeat = None;
+                } else {
+                    self.offset = target;
+                    self.repeat = Some((target, if left < 0 { left } else { left - 1 }));
+                }
+            }
+            _ => return Ok(false),
+        }
+        Ok(true)
+    }
+}
+impl Token<'_> {
+    pub(crate) fn text(&self) -> Result<&str> {
+        let Self::Text { bytes, .. } = self else {
+            return Err(invalid());
+        };
+        std::str::from_utf8(bytes).map_err(|_| invalid())
+    }
+}

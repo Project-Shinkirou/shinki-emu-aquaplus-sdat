@@ -1,0 +1,21 @@
+[package]
+name = "aquaplus-sdat"
+version = "0.1.0"
+edition = "2021"
+publish = false
+license = "GPL-3.0-only"
+
+[lib]
+name = "shinki_emu_aquaplus_sdat"
+crate-type = ["rlib", "cdylib"]
+
+[dependencies]
+ogg = "0.9"
+opus-decoder = "0.1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+shinki-emu-abi = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "d6606c3ba475ada1dc6947c883eb70a29b8c57e4" }
+shinki-emu-sdk = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "d6606c3ba475ada1dc6947c883eb70a29b8c57e4", default-features = false, features = ["runtime", "video"] }
+
+[build-dependencies]
+shinki-emu-build = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "d6606c3ba475ada1dc6947c883eb70a29b8c57e4" }

@@ -1,0 +1,133 @@
+name: AQUAPLUS SDAT core
+
+on:
+  pull_request:
+    branches: [main]
+    paths-ignore: ['docs/**', '**/*.md']
+  push:
+    tags: ['[0-9]*.[0-9]*.[0-9]*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  plan:
+    if: github.event_name == 'pull_request' || (github.event.created && github.repository == 'Project-Shinkirou/shinki-emu-aquaplus-sdat')
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      ios: ${{ steps.plan.outputs.ios }}
+      targets: ${{ steps.plan.outputs.targets }}
+      version: ${{ steps.plan.outputs.version }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          inventory=.shinki/targets.json
+          if [[ "$GITHUB_REF_TYPE" == tag ]]; then
+            git merge-base --is-ancestor HEAD origin/main
+            [[ "$GITHUB_REF_NAME" =~ ^[0-9]+\.[0-9]+\.[0-9]+([+-][0-9A-Za-z.-]+)?$ ]]
+            echo "version=$GITHUB_REF_NAME" >> "$GITHUB_OUTPUT"
+            echo "matrix=$(jq -c '{include:map(select(.mode=="standalone"))}' "$inventory")" >> "$GITHUB_OUTPUT"
+            echo "targets=$(jq -c 'map(.target)' "$inventory")" >> "$GITHUB_OUTPUT"
+            echo "ios=$(jq -ce 'map(select(.target|endswith("-apple-ios")))[0]' "$inventory")" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=0.1.0-ci.$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
+            echo "matrix=$(jq -c '{include:.[0:1]}' "$inventory")" >> "$GITHUB_OUTPUT"
+          fi
+
+  native:
+    needs: plan
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-ci.yml@d6606c3ba475ada1dc6947c883eb70a29b8c57e4
+    with:
+      corekit-rev: d6606c3ba475ada1dc6947c883eb70a29b8c57e4
+      runner: ${{ matrix.runner }}
+      target: ${{ matrix.target }}
+      mode: ${{ matrix.mode }}
+      plugin-id: shinki.emu.aquaplus-sdat
+      producer: aquaplus-sdat
+      version: ${{ needs.plan.outputs.version }}
+      upload: ${{ github.ref_type == 'tag' }}
+
+  ohos:
+    if: github.ref_type == 'tag'
+    needs: plan
+    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/first-party-ohos.yml@d6606c3ba475ada1dc6947c883eb70a29b8c57e4
+    with:
+      corekit-rev: d6606c3ba475ada1dc6947c883eb70a29b8c57e4
+      kind: aquaplus-sdat
+      version: ${{ needs.plan.outputs.version }}
+
+  # The pinned core-ci.yml uploads a raw signed input. Archiving it requires
+  # the original Cargo stream and closure on the same macOS runner.
+  ios:
+    if: github.ref_type == 'tag'
+    needs: [plan, native]
+    runs-on: ${{ fromJSON(needs.plan.outputs.ios).runner }}
+    timeout-minutes: 180
+    env:
+      TARGET: ${{ fromJSON(needs.plan.outputs.ios).target }}
+      PLUGIN: shinki.emu.aquaplus-sdat
+      SHINKI_EMU_PRODUCT_VERSION: ${{ needs.plan.outputs.version }}
+      SHINKI_EMU_PRODUCT_SOURCE_COMMIT: ${{ github.sha }}
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          path: producer
+          persist-credentials: false
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: Project-Shinkirou/ShinkiEMU-CoreKit
+          ref: d6606c3ba475ada1dc6947c883eb70a29b8c57e4
+          path: corekit
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065b
+        with:
+          python-version: '3.11'
+      - name: Build, verify and archive the iOS composition input
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools=corekit/tools/core-ci
+          target=(--plugin-id "$PLUGIN" --target "$TARGET")
+          build=(--source producer --producer aquaplus-sdat --library-package aquaplus-sdat --cargo-messages input/cargo.jsonl "${target[@]}")
+          python producer/.shinki/core-ci.py --target "$TARGET" --mode signed-input --out input
+          cargo install cargo-about --version 0.9.3 --locked --features cli --bin cargo-about
+          cargo run --locked --manifest-path corekit/Cargo.toml -p shinki-emu-core-closure -- \
+            "${build[@]}" --corekit corekit --mode signed-input --output input/closure.json
+          python "$tools/stage_core.py" "${build[@]}" --mode signed-input --closure input/closure.json \
+            --repo "https://github.com/$GITHUB_REPOSITORY" --commit "$GITHUB_SHA" --version "$SHINKI_EMU_PRODUCT_VERSION" --output stage
+          python "$tools/verify_product_runtime.py" stage --source producer --mode signed-input "${target[@]}"
+          python "$tools/archive_signed_input.py" "${build[@]}" --stage stage --closure input/closure.json --output archive
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: standalone-${{ env.PLUGIN }}-${{ env.TARGET }}
+          path: archive/
+          if-no-files-found: error
+          compression-level: 0
+
+  publish:
+    if: github.ref_type == 'tag'
+    needs: [plan, native, ios, ohos]
+    permissions:
+      contents: write
+      actions: read
+    uses: Project-Shinkirou/ShinkiEMU-CoreKit/.github/workflows/core-publish.yml@d6606c3ba475ada1dc6947c883eb70a29b8c57e4
+    with:
+      corekit-rev: d6606c3ba475ada1dc6947c883eb70a29b8c57e4
+      plugin-id: shinki.emu.aquaplus-sdat
+      targets: ${{ needs.plan.outputs.targets }}
+      artifact-pattern: standalone-shinki.emu.aquaplus-sdat-*

@@ -1,0 +1,9 @@
+repo = "https://github.com/Project-Shinkirou/shinki-emu-aquaplus-sdat"
+plugin_id = "shinki.emu.aquaplus-sdat"
+
+[ohos]
+producer = "aquaplus-sdat"
+library_package = "aquaplus-sdat"
+
+[ohos.targets]
+aarch64-unknown-linux-ohos = { soname = "libshinki_emu_aquaplus_sdat.so", workflow = true }

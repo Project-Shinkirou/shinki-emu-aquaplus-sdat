@@ -1,6 +1,14 @@
-use crate::graphics::{H, W};
 use crate::runtime::Game;
+use crate::{
+    config,
+    presentation::{Presentation, Renderer, Requests, RENDER},
+    text::Text,
+};
+#[cfg(not(target_arch = "wasm32"))]
+use crate::{gpu::Gpu, presentation::SIZE};
 use shinki_emu_abi as abi;
+#[cfg(not(target_arch = "wasm32"))]
+use shinki_emu_sdk::gpu_scene::GpuSceneHost;
 use shinki_emu_sdk::{
     host_audio::HostAudioSink,
     native::{lease_cpu, pump::CommandPump, NativeFailure as Failure, ServiceContext},
@@ -14,7 +22,7 @@ use std::{
     path::Path,
     ptr,
     sync::{
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicUsize, Ordering},
         mpsc::{sync_channel, Receiver, SyncSender, TrySendError},
         Arc, Mutex,
     },
@@ -22,20 +30,6 @@ use std::{
     time::Duration,
 };
 
-const SIZE: abi::Extent = abi::Extent {
-    width: W as u32,
-    height: H as u32,
-};
-const SURFACE: abi::SurfaceInfo = abi::SurfaceInfo {
-    kind: abi::SURFACE_CPU,
-    pixel_format: abi::PIXEL_RGBA8,
-    color: abi::COLOR_SRGB,
-    alpha: abi::ALPHA_OPAQUE,
-    rows: abi::ROWS_TOP_DOWN,
-    logical: SIZE,
-    raster: SIZE,
-    stride: W as u64 * 4,
-};
 const FORMAT: abi::Bytes = abi::Bytes::from_static(b"aquaplus-sdat");
 const NAME: abi::Bytes = abi::Bytes::from_static(b"shinki-emu-aquaplus-sdat");
 const VERSION: &str = match option_env!("SHINKI_EMU_PRODUCT_VERSION") {
@@ -132,14 +126,14 @@ unsafe extern "C" fn describe(out: *mut abi::Descriptor, error: *mut abi::Error)
                 family_id: FORMAT,
                 plugin_id: abi::Bytes::from_static(b"shinki.emu.aquaplus-sdat"),
                 version: abi::Bytes::from_static(VERSION.as_bytes()),
-                behavior: Some(abi::behaviors!(abi::CAP_CPU_SURFACE => 1)),
+                behavior: Some(abi::behaviors!(abi::CAP_CPU_SURFACE => 1,abi::CAP_RENDER_EXTENT=>1,abi::CAP_TEXT_HOOK=>1,abi::CAP_ASYNC_TEXT=>1,abi::CAP_CONFIGURED_FONT_PRIORITY=>1)),
                 formats: &FORMAT,
                 format_count: 1,
-                configuration: ptr::null(),
-                configuration_count: 0,
+                configuration: config::FIELDS.0.as_ptr(),
+                configuration_count: config::FIELDS.0.len(),
                 display_name: NAME,
                 family_name: FORMAT,
-                render: abi::RenderExtentSupport::default(),
+                render: RENDER,
             });
         }
         Ok(())
@@ -212,15 +206,15 @@ impl InputBatch {
             }
             match event.kind {
                 abi::INPUT_POINTER_MOVE | abi::INPUT_POINTER_BUTTON => {
-                    if event.displayed.session_epoch != epoch
-                        || event.displayed.output_epoch != 1
-                        || event.displayed.generation == 0
-                    {
+                    if event.displayed.session_epoch != epoch || event.displayed.generation == 0 {
                         return Err(invalid(abi::STALE_CONTEXT));
                     }
                     if !event.x.is_finite() || !event.y.is_finite() {
                         return Err(invalid(abi::INVALID_ARGUMENT));
                     }
+                }
+                abi::INPUT_POINTER_CANCEL if event.pressed != 0 || event.repeat != 0 => {
+                    return Err(invalid(abi::INVALID_ARGUMENT))
                 }
                 abi::INPUT_WINDOW if !event.window.flags_valid() => {
                     return Err(invalid(abi::INVALID_ARGUMENT));
@@ -261,18 +255,19 @@ impl InputBatch {
 enum Command {
     Input(InputBatch),
     Pause(bool),
+    Menu(&'static str),
 }
 
 struct Published {
-    pixels: Arc<Vec<u8>>,
-    generation: u64,
-    timestamp_ns: u64,
+    view: Presentation,
+    menu: (bool, bool),
     state: u32,
     failure: Option<Failure>,
 }
 
 struct Shared {
-    services: ServiceContext,
+    services: Arc<ServiceContext>,
+    requests: Requests,
     sink: HostAudioSink,
     published: Mutex<Published>,
     leases: Arc<AtomicUsize>,
@@ -286,11 +281,38 @@ impl Shared {
         Ok(())
     }
 
-    fn run(&self, mut game: Game, rx: Receiver<Command>) -> Result<()> {
+    fn run(
+        &self,
+        mut game: Game,
+        rx: Receiver<Command>,
+        #[cfg(not(target_arch = "wasm32"))] host: Option<GpuSceneHost>,
+        ready: SyncSender<()>,
+    ) -> Result<()> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let raster = self.published.lock().unwrap().view.surface.raster;
+        #[cfg(not(target_arch = "wasm32"))]
+        let mut gpu = Gpu::open(host, SIZE, raster)?;
+        #[cfg(not(target_arch = "wasm32"))]
+        if let Some(output) = gpu.as_mut() {
+            output.present(1, game.pixels(), game.background(), raster)?;
+        } else if self.published.lock().unwrap().view.pixels.is_empty() {
+            let view = Presentation::new(
+                self.services.session,
+                raster,
+                game.generation(),
+                game.pixels(),
+                false,
+            )
+            .map_err(invalid)?;
+            self.published.lock().unwrap().view = view;
+        }
+        let mut renderer = Renderer::new(&self.published.lock().unwrap().view, game.generation());
+        ready.send(()).map_err(|_| cancelled())?;
+        drop(ready);
         let mut pump = CommandPump::new(rx, Duration::from_millis(10));
         let mut paused = false;
         let mut elapsed_ns = 0u64;
-        let mut generation = game.generation();
+        let mut menu = game.menu();
         const QUEUE_FRAMES: u64 = 1920;
         let mut pcm = Vec::with_capacity(QUEUE_FRAMES as usize * 2);
         while let Some(tick) = pump.next_tick(|| self.services.is_cancelled()) {
@@ -299,6 +321,7 @@ impl Shared {
                     if paused != *value {
                         paused = *value;
                         if paused {
+                            game.clear_buttons();
                             self.sink.flush()?;
                         }
                         self.published.lock().unwrap().state = if paused {
@@ -310,27 +333,47 @@ impl Shared {
                     }
                     continue;
                 }
-                _ if paused => continue,
+                Some(Command::Menu(key)) => {
+                    game.shortcut(key).map_err(io_failure)?;
+                    &[][..]
+                }
+                _ if paused => &[][..],
                 Some(Command::Input(batch)) => batch.events.as_slice(),
                 None => &[],
             };
-            game.tick(Duration::from_nanos(tick.elapsed_ns), input)
-                .map_err(io_failure)?;
+            if !paused {
+                game.tick(Duration::from_nanos(tick.elapsed_ns), input)
+                    .map_err(io_failure)?;
+                elapsed_ns += tick.elapsed_ns;
+            }
+            if game.discard_audio() {
+                self.sink.discard_pending()?;
+            }
+            if menu != game.menu() {
+                menu = game.menu();
+                self.published.lock().unwrap().menu = menu;
+            }
             if game.finished() {
                 self.published.lock().unwrap().state = abi::SESSION_FINISHED;
                 return Ok(());
             }
-            elapsed_ns += tick.elapsed_ns;
-            if generation != game.generation() {
-                generation = game.generation();
-                let mut frame = self.published.lock().unwrap();
-                if let Some(buffer) = Arc::get_mut(&mut frame.pixels) {
-                    buffer.copy_from_slice(game.pixels());
-                } else {
-                    frame.pixels = Arc::new(game.pixels().to_vec());
+            if let Some(view) =
+                renderer.render(&self.requests, game.generation(), game.pixels(), elapsed_ns)
+            {
+                #[cfg(not(target_arch = "wasm32"))]
+                if let Some(output) = gpu.as_mut() {
+                    output.present(
+                        view.identity.generation,
+                        game.pixels(),
+                        game.background(),
+                        view.surface.raster,
+                    )?;
                 }
-                frame.generation = generation;
-                frame.timestamp_ns = elapsed_ns;
+                let old = std::mem::replace(&mut self.published.lock().unwrap().view, view);
+                renderer.recycle(old);
+            }
+            if paused {
+                continue;
             }
             // Refill from the device clock. Replaying elapsed wall time after
             // a slow asset load adds an unbounded debt of blocking writes.
@@ -359,14 +402,27 @@ struct Session {
 }
 
 impl Session {
-    fn start(shared: Arc<Shared>, game: Game) -> Result<Self> {
+    fn start(
+        shared: Arc<Shared>,
+        game: Game,
+        #[cfg(not(target_arch = "wasm32"))] host: Option<GpuSceneHost>,
+    ) -> Result<Self> {
+        let (ready, opened) = sync_channel(1);
         let (tx, rx) = sync_channel(32);
         let owner = shared.clone();
         let worker = thread::Builder::new()
             .name("sdat".into())
             .spawn(move || {
-                let result = catch_unwind(AssertUnwindSafe(|| owner.run(game, rx)))
-                    .unwrap_or_else(|_| Err(panicked()));
+                let result = catch_unwind(AssertUnwindSafe(|| {
+                    owner.run(
+                        game,
+                        rx,
+                        #[cfg(not(target_arch = "wasm32"))]
+                        host,
+                        ready,
+                    )
+                }))
+                .unwrap_or_else(|_| Err(panicked()));
                 let mut frame = owner.published.lock().unwrap_or_else(|e| e.into_inner());
                 match result {
                     Err(e) if !owner.services.cancelled.load(Ordering::Acquire) => {
@@ -378,6 +434,17 @@ impl Session {
             })
             .map_err(io_failure)?;
         let session = Self { shared, tx, worker };
+        if opened.recv().is_err() {
+            session.worker.join().map_err(|_| panicked())?;
+            let failure = session
+                .shared
+                .published
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .failure
+                .take();
+            return Err(failure.unwrap_or_else(cancelled));
+        }
         if let Err(e) = session.shared.check() {
             session.stop()?;
             return Err(e);
@@ -428,20 +495,14 @@ unsafe extern "C" fn open(
             || req.host.cancellation.is_cancelled.is_none()
             || req.session_epoch == 0
             || !req.window.flags_valid()
-            || req.configuration_count != 0
-            || req.render_extent != abi::Extent::default()
         {
             return Err(invalid(abi::INVALID_ARGUMENT));
         }
-        let services = ServiceContext {
-            session: req.session_epoch,
-            epoch: AtomicU64::new(1),
-            cancelled: AtomicBool::new(false),
-            waiting: AtomicBool::new(false),
-            text: None,
-            window: None,
-            host_cancel: Some(req.host.cancellation),
-        };
+        let settings = unsafe { config::Settings::read(req) }.map_err(invalid)?;
+        let text = Text::open(req).map_err(invalid)?;
+        let services = text.services();
+        #[cfg(not(target_arch = "wasm32"))]
+        let host = unsafe { GpuSceneHost::from_request(request) }.map_err(invalid)?;
         if services.is_cancelled() {
             return Err(cancelled());
         }
@@ -470,29 +531,47 @@ unsafe extern "C" fn open(
         } else {
             None
         };
-        let game = Game::open(unsafe { game_path(req.game_path) }?, data).map_err(io_failure)?;
+        let game = Game::open(unsafe { game_path(req.game_path) }?, data, settings, text)
+            .map_err(io_failure)?;
+        let view = Presentation::new(
+            req.session_epoch,
+            req.render_extent,
+            game.generation(),
+            game.pixels(),
+            #[cfg(target_arch = "wasm32")]
+            false,
+            #[cfg(not(target_arch = "wasm32"))]
+            host.is_some(),
+        )
+        .map_err(invalid)?;
+        let surface = view.surface;
         if services.is_cancelled() {
             return Err(cancelled());
         }
         let shared = Arc::new(Shared {
+            requests: Requests::default(),
             services,
             sink,
             published: Mutex::new(Published {
-                pixels: Arc::new(game.pixels().to_vec()),
-                generation: game.generation(),
-                timestamp_ns: 0,
+                view,
+                menu: game.menu(),
                 state: abi::SESSION_RUNNING,
                 failure: None,
             }),
             leases: Arc::new(AtomicUsize::new(0)),
         });
-        let session = Session::start(shared, game)?;
+        let session = Session::start(
+            shared,
+            game,
+            #[cfg(not(target_arch = "wasm32"))]
+            host,
+        )?;
         unsafe {
             out.write(abi::OpenResult {
                 session: Box::into_raw(Box::new(session)).cast(),
                 context_epoch: 1,
                 output_epoch: 1,
-                surface: SURFACE,
+                surface,
             });
         }
         Ok(())
@@ -514,13 +593,20 @@ unsafe extern "C" fn input(
         let source = unsafe { abi::borrowed_array(events, count, 256) }.map_err(invalid)?;
         if source.iter().all(|e| match e.kind {
             abi::INPUT_KEY => e.pressed == 0 || e.repeat != 0,
-            abi::INPUT_POINTER_BUTTON => e.pressed == 0,
-            abi::INPUT_POINTER_MOVE => false,
+            abi::INPUT_POINTER_BUTTON | abi::INPUT_POINTER_MOVE | abi::INPUT_POINTER_CANCEL => {
+                false
+            }
             _ => true,
         }) {
             return Ok(());
         }
-        let batch = unsafe { InputBatch::copy(source, session.shared.services.session) }?;
+        let mut batch = unsafe { InputBatch::copy(source, session.shared.services.session) }?;
+        {
+            let frame = session.shared.published.lock().unwrap();
+            for event in &mut batch.events {
+                frame.view.map_input(event).map_err(invalid)?;
+            }
+        }
         session.enqueue(Command::Input(batch))
     })
 }
@@ -538,10 +624,16 @@ unsafe extern "C" fn state(
         let frame = shared.published.lock().unwrap();
         unsafe {
             out.write(abi::SessionState {
-                state: frame.state,
+                state: if frame.state == abi::SESSION_RUNNING
+                    && shared.services.waiting.load(Ordering::Acquire)
+                {
+                    abi::SESSION_WAITING
+                } else {
+                    frame.state
+                },
                 flags: 0,
                 context_epoch: shared.services.epoch.load(Ordering::Acquire),
-                output_epoch: 1,
+                output_epoch: frame.view.identity.output_epoch,
                 error: frame
                     .failure
                     .as_ref()
@@ -569,15 +661,18 @@ unsafe extern "C" fn frame(
         if let Some(e) = &frame.failure {
             return Err(e.clone());
         }
-        let identity = abi::FrameIdentity {
-            session_epoch: shared.services.session,
-            output_epoch: 1,
-            generation: frame.generation,
-        };
-        let snapshot =
-            abi::FrameSurface::snapshot(previous, identity, SURFACE, frame.timestamp_ns, || {
-                lease_cpu(&frame.pixels, &shared.leases, |pixels| pixels.as_slice())
-            });
+        let view = &frame.view;
+        let mut identity = view.identity;
+        if view.pixels.is_empty() {
+            identity.generation = 0;
+        }
+        let snapshot = abi::FrameSurface::snapshot(
+            previous,
+            identity,
+            view.surface,
+            view.timestamp_ns,
+            || lease_cpu(&view.pixels, &shared.leases, |pixels| pixels.as_slice()),
+        );
         unsafe { out.write(snapshot) };
         Ok(())
     })
@@ -615,10 +710,40 @@ unsafe extern "C" fn control(handle: abi::Session, op: u32, error: *mut abi::Err
     match op {
         abi::CONTROL_PAUSE => unsafe { set_paused(handle, 1, error) },
         abi::CONTROL_RESUME => unsafe { set_paused(handle, 0, error) },
+        op if config::shortcut(op).is_some() => boundary(error, || {
+            let session = unsafe { session(handle) }?;
+            let key = config::shortcut(op).unwrap();
+            let (enabled, quick) = session.shared.published.lock().unwrap().menu;
+            if !enabled || key == "F9" && !quick {
+                return Err(invalid(abi::INVALID_STATE));
+            }
+            session.enqueue(Command::Menu(key))
+        }),
         _ => abi::UNSUPPORTED,
     }
 }
 
+unsafe extern "C" fn pace(handle: abi::Session, hint: abi::FramePacingHint) -> abi::Status {
+    match unsafe { session(handle) } {
+        Ok(s) => s.shared.requests.update_pacing(hint),
+        Err(e) => e.status,
+    }
+}
+unsafe extern "C" fn resize(handle: abi::Session, extent: abi::Extent) -> abi::Status {
+    match unsafe { session(handle) } {
+        Ok(s) => s.shared.requests.request_extent(extent),
+        Err(e) => e.status,
+    }
+}
+static PACING: abi::FramePacingV1 = abi::FramePacingV1 {
+    header: abi::FramePacingV1::HEADER,
+    update: Some(pace),
+};
+static RESIZE: abi::DynamicRenderExtentV1 = abi::DynamicRenderExtentV1 {
+    header: abi::DynamicRenderExtentV1::HEADER,
+    request: Some(resize),
+};
+static CANCEL: abi::Header = abi::Header::of::<abi::Header>();
 static PAUSE: abi::SessionPauseV1 = abi::SessionPauseV1 {
     header: abi::SessionPauseV1::HEADER,
     set_paused: Some(set_paused),
@@ -643,6 +768,12 @@ unsafe extern "C" fn resolve(
     let table = match key {
         abi::SESSION_PAUSE_EXTENSION => ptr::from_ref(&PAUSE).cast(),
         abi::AUDIO_OUTPUT_EXTENSION => ptr::from_ref(&abi::AUDIO_OUTPUT_MARKER).cast(),
+        abi::SESSION_MENU_EXTENSION => ptr::from_ref(&config::MENU).cast(),
+        abi::CONFIG_PATHS_EXTENSION => ptr::from_ref(&config::PICKERS).cast(),
+        abi::PATCH_TRANSFORM_EXTENSION => ptr::from_ref(&crate::patch::PATCH).cast(),
+        abi::INPUT_POINTER_CANCEL_EXTENSION => ptr::from_ref(&CANCEL).cast(),
+        abi::DYNAMIC_RENDER_EXTENT_EXTENSION => ptr::from_ref(&RESIZE).cast(),
+        abi::FRAME_PACING_EXTENSION => ptr::from_ref(&PACING).cast(),
         _ => match STANDARD.resolve(key, version) {
             Some(table) => table,
             None => return abi::UNSUPPORTED,

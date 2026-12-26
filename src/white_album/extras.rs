@@ -78,6 +78,7 @@ fn arrow(action: Action, left: i32, right: i32, y: i32) -> i32 {
 pub(super) struct Extras {
     dir: PathBuf,
     progress: Progress,
+    pub(super) fonts: crate::graphics::FontSet,
     row: usize,
     screen: Screen,
     pub movie: Option<Movie>,
@@ -99,6 +100,7 @@ impl Extras {
         Ok(Self {
             dir: dir.to_owned(),
             progress: progress.clone(),
+            fonts: Default::default(),
             row: 0,
             screen: Screen::Menu(Atlas::load(&fs::read(dir.join("TitleParts.tex"))?)?),
             movie: None,
@@ -191,7 +193,11 @@ impl Extras {
                 } else if matches!(action, Action::Confirm | Action::Pointer(_, _, true)) {
                     let dir = &self.dir;
                     self.screen = match rows[next] {
-                        0 => Screen::Album(Box::new(Album::open(dir, &self.progress)?)),
+                        0 => {
+                            let mut album = Album::open(dir, &self.progress)?;
+                            album.font.set_fonts(&self.fonts);
+                            Screen::Album(Box::new(album))
+                        }
                         1 => Screen::Replay(Replay::open(dir, &self.progress)?),
                         2 => Screen::Music(Music::open(dir, &self.progress)?),
                         3 => Screen::Voice(Box::new(Voice::open(dir, mixer)?)),

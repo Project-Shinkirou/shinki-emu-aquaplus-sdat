@@ -1,0 +1,15 @@
+{
+  "plugin_id": "shinki.emu.aquaplus-sdat",
+  "display_name": "shinki-emu-aquaplus-sdat",
+  "version": "0.1.0",
+  "license": "GPL-3.0-only",
+  "licenses": ["LICENSE-GPL-3.0"],
+  "abi_layout": "53484b4900040002",
+  "target": "wasm32-unknown-emscripten",
+  "requiresSharedMemory": true,
+  "crate": "bindings",
+  "userFiles": ["aquaplus-sdat/"],
+  "implementations": [
+    {"plugin_id": "shinki.emu.aquaplus-sdat", "family_id": "aquaplus-sdat"}
+  ]
+}

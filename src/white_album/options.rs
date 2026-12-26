@@ -23,7 +23,7 @@ const ROWS: [usize; 3] = [7, 11, 5];
 pub(crate) struct Options {
     pub values: [i32; 24],
     atlas: Atlas,
-    font: Font,
+    pub(super) font: Font,
     backdrop: OnceCell<Vec<u8>>,
     page: usize,
     row: usize,

@@ -27,16 +27,22 @@ pub(crate) struct Game {
     pixels: Vec<u8>,
     generation: u64,
     fraction: u128,
+    buttons: u32,
 }
 impl Game {
     pub fn game_id(root: &Path) -> Result<String> {
         Ok(Edition::load(root)?.identity())
     }
-    pub fn open(root: &Path, data: Option<&Path>) -> Result<Self> {
+    pub fn open(
+        root: &Path,
+        data: Option<&Path>,
+        settings: crate::config::Settings,
+        text: crate::text::Text,
+    ) -> Result<Self> {
         let edition = Edition::load(root)?;
         let mixer = Edition::mixer(root)?;
         let mut pixels = vec![0; W * H * 4];
-        let mut player = Player::open(root, edition, data)?;
+        let mut player = Player::open(root, edition, data, settings, text)?;
         player.boot(&mut pixels)?;
         Ok(Self {
             player,
@@ -44,6 +50,7 @@ impl Game {
             pixels,
             generation: 1,
             fraction: 0,
+            buttons: 0,
         })
     }
     pub fn pixels(&self) -> &[u8] {
@@ -57,6 +64,31 @@ impl Game {
     }
     pub fn finished(&self) -> bool {
         self.player.finished
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn background(&self) -> Option<crate::gpu::Background<'_>> {
+        self.player.background()
+    }
+    pub fn discard_audio(&mut self) -> bool {
+        std::mem::take(&mut self.player.discard_audio)
+    }
+    pub fn menu(&self) -> (bool, bool) {
+        (
+            self.player.menu_enabled("KeyS"),
+            self.player.menu_enabled("F9"),
+        )
+    }
+    pub fn shortcut(&mut self, key: &str) -> Result<()> {
+        if self
+            .player
+            .shortcut(key, &mut self.pixels, &mut self.mixer)?
+        {
+            self.generation += 1;
+        }
+        Ok(())
+    }
+    pub fn clear_buttons(&mut self) {
+        self.buttons = 0;
     }
     pub fn tick(&mut self, elapsed: Duration, input: &[abi::InputEvent]) -> Result<()> {
         self.fraction += elapsed.as_nanos() * 60;
@@ -90,13 +122,27 @@ impl Game {
                         _ => continue,
                     }
                 }
-                abi::INPUT_POINTER_BUTTON
-                    if e.pressed == 1 && e.button == abi::BUTTON_SECONDARY =>
-                {
-                    Action::Back
+                abi::INPUT_POINTER_CANCEL => {
+                    self.buttons &= !1u32.checked_shl(e.button).unwrap_or(0);
+                    continue;
                 }
-                abi::INPUT_POINTER_BUTTON if e.pressed == 1 && e.button == abi::BUTTON_PRIMARY => {
-                    Action::Pointer(e.x as i32, e.y as i32, true)
+                abi::INPUT_POINTER_BUTTON
+                    if matches!(e.button, abi::BUTTON_PRIMARY | abi::BUTTON_SECONDARY) =>
+                {
+                    let mask = 1 << e.button;
+                    if e.pressed == 1 {
+                        self.buttons |= mask;
+                        continue;
+                    }
+                    if self.buttons & mask == 0 {
+                        continue;
+                    }
+                    self.buttons &= !mask;
+                    if e.button == abi::BUTTON_PRIMARY {
+                        Action::Pointer(e.x as i32, e.y as i32, true)
+                    } else {
+                        Action::Back
+                    }
                 }
                 abi::INPUT_POINTER_MOVE => Action::Pointer(e.x as i32, e.y as i32, false),
                 _ => continue,

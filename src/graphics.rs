@@ -117,12 +117,26 @@ impl Atlas {
     }
 }
 
+#[path = "font.rs"]
+mod font;
+pub(crate) use font::FontSet;
+
 pub struct Font {
     pages: Vec<Image>,
     glyphs: HashMap<u32, (usize, Rect)>,
+    height: i32,
+    faces: font::Faces,
 }
 impl Font {
     pub fn load(pack: &mut Archive, names: &[&str]) -> Result<Self> {
+        // Atlas cells include padding. The filename gives the nominal type size.
+        let height = names
+            .first()
+            .and_then(|name| name.strip_prefix("ch"))
+            .and_then(|name| name.split_once("px"))
+            .and_then(|(size, _)| size.parse::<i32>().ok())
+            .filter(|size| (1..=42).contains(size))
+            .unwrap_or(42);
         let mut pages = Vec::new();
         let mut glyphs = HashMap::new();
         for name in names {
@@ -145,19 +159,46 @@ impl Font {
             }
             pages.push(img);
         }
-        Ok(Self { pages, glyphs })
+        Ok(Self {
+            pages,
+            glyphs,
+            height,
+            faces: font::Faces::default(),
+        })
     }
     pub fn line(&self, dst: &mut [u8], text: &str, mut x: i32, y: i32) {
+        // Keep the same grid as the incremental options preview.
+        if y <= -(H as i32) || y >= H as i32 {
+            return;
+        }
         for ch in text.chars() {
+            if x >= W as i32 {
+                break;
+            }
+            let advance = if ch.is_ascii() {
+                (self.height + 1) / 2
+            } else {
+                self.height
+            };
+            if x <= -(W as i32) {
+                x += advance;
+                continue;
+            }
             let key = ch
                 .encode_utf8(&mut [0; 4])
                 .as_bytes()
                 .iter()
                 .fold(0u32, |n, &b| n << 8 | b as u32);
-            if let Some(&(page, r)) = self.glyphs.get(&key) {
-                self.pages[page].blit(dst, r, x, y);
+            let atlas = self.glyphs.get(&key);
+            if !self
+                .faces
+                .draw(dst, ch, (x, y), (advance, self.height), atlas.is_some())
+            {
+                if let Some(&(page, r)) = atlas {
+                    self.pages[page].blit(dst, r, x, y);
+                }
             }
-            x += if ch.is_ascii() { 21 } else { 42 };
+            x += advance;
         }
     }
 }

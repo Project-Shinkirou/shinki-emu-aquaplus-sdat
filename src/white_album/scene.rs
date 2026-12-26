@@ -1,6 +1,9 @@
 use super::wardrobe;
+#[cfg(not(target_arch = "wasm32"))]
+use crate::gpu::Background;
 
 use crate::{
+    gpu::BackgroundImage,
     graphics::{Image, H, W},
     invalid,
     portrait::Portraits,
@@ -70,7 +73,7 @@ pub(super) struct Scene {
     portraits: Portraits,
     palettes: Palettes,
     prepared: Option<(i32, Lighting)>,
-    bg: Option<Image>,
+    bg: Option<BackgroundImage>,
     cut: Option<Image>,
     fade: Motion,
     previous: Vec<u8>,
@@ -114,9 +117,9 @@ impl Scene {
                 Image::load(&self.backgrounds.read(name)?).map(Some)
             }
         };
-        self.bg = load(&state.background)?;
+        let mut bg = load(&state.background)?;
         self.cut = load(&state.cut)?;
-        if let Some(img) = &mut self.bg {
+        if let Some(img) = &mut bg {
             self.palettes.apply(
                 &mut img.rgba,
                 &Lighting {
@@ -125,6 +128,7 @@ impl Scene {
                 },
             );
         }
+        self.bg = bg.map(BackgroundImage::from);
         self.fade = Motion::default();
         self.mask = None;
         self.previous.clear();
@@ -226,7 +230,7 @@ impl Scene {
                     s.actor_lights = [None, None];
                 }
                 s.light = light;
-                self.bg = Some(image);
+                self.bg = Some(image.into());
                 s.background = name;
                 s.x.set(get(4, 0) as f32 * 1.5, 0);
                 s.y.set(get(5, 0) as f32 * 1.5, 0);
@@ -318,6 +322,36 @@ impl Scene {
         }
         dirty || s.rain || s.snow || s.sigh
     }
+    // Background Parts use a top-left pivot, including on scrolling CGs.
+    fn crop(&self, img: &BackgroundImage, x: f32, y: f32) -> Option<(usize, usize)> {
+        let s = &self.state;
+        (x >= 0.0
+            && y >= 0.0
+            && x + W as f32 <= img.w as f32
+            && y + H as f32 <= img.h as f32
+            && s.zx.value() == 100.0
+            && s.zy.value() == 100.0
+            && s.rotation.value() == 0.0)
+            .then_some((x as usize, y as usize))
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(super) fn background(&self) -> Option<Background<'_>> {
+        let s = &self.state;
+        if self.fade.elapsed < self.fade.duration
+            || s.shake[2] > 0
+            || s.sun
+            || s.rain
+            || s.snow
+            || s.sigh
+        {
+            return None;
+        }
+        let img = self.bg.as_ref()?;
+        let (x, y) = self.crop(img, s.x.value(), s.y.value())?;
+        img.background(x, y)
+    }
+
     pub fn draw(&self, pixels: &mut [u8]) {
         let s = &self.state;
         let (mut dx, mut dy) = (s.x.value(), s.y.value());
@@ -328,23 +362,15 @@ impl Scene {
             dy += angle.cos() * offset;
         }
         if let Some(img) = &self.bg {
-            // Background Parts use a top-left pivot. Pan coordinates name
-            // the viewport origin, including on tall, scrolling CGs.
-            if dx >= 0.0
-                && dy >= 0.0
-                && dx + W as f32 <= img.w as f32
-                && dy + H as f32 <= img.h as f32
-                && s.zx.value() == 100.0
-                && s.zy.value() == 100.0
-                && s.rotation.value() == 0.0
-            {
-                let origin = (dy as usize * img.w + dx as usize) * 4;
+            let rgba = img.pixels();
+            if let Some((x, y)) = self.crop(img, dx, dy) {
+                let origin = (y * img.w + x) * 4;
                 if img.w == W {
-                    pixels.copy_from_slice(&img.rgba[origin..origin + W * H * 4]);
+                    pixels.copy_from_slice(&rgba[origin..origin + W * H * 4]);
                 } else {
                     for (j, row) in pixels.as_chunks_mut::<{ W * 4 }>().0.iter_mut().enumerate() {
                         let start = origin + j * img.w * 4;
-                        row.copy_from_slice(&img.rgba[start..start + W * 4]);
+                        row.copy_from_slice(&rgba[start..start + W * 4]);
                     }
                 }
             } else {
@@ -360,7 +386,7 @@ impl Scene {
                         let v = ((x * sn + y * cs) * sy + 540.0 + dy).clamp(0.0, (img.h - 1) as f32)
                             as usize;
                         let k = (v * img.w + u) * 4;
-                        p.copy_from_slice(&img.rgba[k..k + 4]);
+                        p.copy_from_slice(&rgba[k..k + 4]);
                     }
                 }
             }

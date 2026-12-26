@@ -10,6 +10,7 @@ use super::{
     toolbar::{Command, Toolbar},
     Scripts,
 };
+use crate::text::{Slot, Text};
 use crate::{
     audio::Mixer,
     graphics::{Atlas, Font, W},
@@ -153,7 +154,49 @@ enum Mode {
     Extras,
 }
 
+// Only source text belongs in saves. Translations expire with the displayed page.
+#[derive(Default)]
+struct DisplayText {
+    lines: Option<Vec<String>>,
+    name: Option<String>,
+    choices: Vec<Option<String>>,
+}
+impl DisplayText {
+    fn replace(&mut self, slot: Slot, value: String) {
+        match slot {
+            Slot::Speaker => self.name = Some(value),
+            Slot::Choice(i) => {
+                if let Some(label) = self.choices.get_mut(i) {
+                    *label = Some(value);
+                }
+            }
+            Slot::Dialogue => {
+                let mut lines = vec![String::new()];
+                let mut width = 0;
+                for ch in value.chars().filter(|&c| c != '\r') {
+                    let size = if ch.is_ascii() { 1 } else { 2 };
+                    if ch == '\n' || width + size > 72 {
+                        lines.push(String::new());
+                        width = 0;
+                        if ch == '\n' {
+                            continue;
+                        }
+                    }
+                    lines.last_mut().unwrap().push(ch);
+                    width += size;
+                }
+                self.lines = Some(lines);
+            }
+        }
+    }
+}
+
 pub(crate) struct Player {
+    fonts: crate::graphics::FontSet,
+    text: Text,
+    translated: DisplayText,
+    text_changed: bool,
+    pub discard_audio: bool,
     edition: Edition,
     index: HashMap<String, Range<usize>>,
     identity: String,
@@ -190,7 +233,13 @@ pub(crate) struct Player {
     card_ticks: u32,
 }
 impl Player {
-    pub fn open(root: &Path, edition: Edition, data: Option<&Path>) -> Result<Self> {
+    pub fn open(
+        root: &Path,
+        edition: Edition,
+        data: Option<&Path>,
+        settings: crate::config::Settings,
+        text: Text,
+    ) -> Result<Self> {
         let identity = edition.identity();
         let storage = data
             .map(Path::to_owned)
@@ -208,11 +257,21 @@ impl Player {
             Some(Err(e)) if e.kind() != ErrorKind::NotFound => return Err(e),
             _ => None,
         };
-        let values = match storage.as_ref().map(|p| fs::read(p.join("settings.json"))) {
+        let mut values = match storage.as_ref().map(|p| fs::read(p.join("settings.json"))) {
             Some(Ok(bytes)) => serde_json::from_slice(&bytes).map_err(Error::other)?,
             Some(Err(e)) if e.kind() != ErrorKind::NotFound => return Err(e),
             _ => DEFAULTS,
         };
+        let (speeds, rest) = values.split_at_mut(2);
+        for (value, configured) in speeds
+            .iter_mut()
+            .zip(settings.speeds)
+            .chain(rest[2..5].iter_mut().zip(settings.volumes))
+        {
+            if let Some(n) = configured {
+                *value = n;
+            }
+        }
         let scripts = Scripts::open(&edition.scripts)?;
         let mut index = HashMap::new();
         for (key, code) in scripts.entries {
@@ -227,6 +286,11 @@ impl Player {
         let font_pack = Archive::open(&edition.dir.join("Font.pck"))?;
         let ui = Atlas::load(&fs::read(edition.dir.join("GameParts.tex"))?)?;
         Ok(Self {
+            fonts: settings.fonts,
+            text,
+            translated: Default::default(),
+            text_changed: false,
+            discard_audio: false,
             high_skip: false,
             toolbar: Toolbar::open(&edition.dir)?,
             guide: Atlas::load(&fs::read(edition.dir.join("GuideParts.tex"))?)?,
@@ -268,6 +332,9 @@ impl Player {
         Ok(())
     }
     fn start(&mut self, pixels: &mut [u8], mixer: &mut Mixer) -> Result<()> {
+        self.discard_audio = true;
+        self.text.clear();
+        self.translated = DisplayText::default();
         self.boot = None;
         self.mode = Mode::Title;
         self.movie = None;
@@ -331,6 +398,7 @@ impl Player {
         Ok(())
     }
     fn load_event(&mut self, id: usize) -> Result<()> {
+        self.text_changed = true;
         let name = self.event(id)?.key.clone();
         if !self.index.contains_key(&name) {
             return Err(Error::new(ErrorKind::NotFound, name));
@@ -477,6 +545,7 @@ impl Player {
         self.story.place = None;
         self.card_ticks = if self.skip { 15 } else { 120 };
         mixer.stop_all();
+        self.discard_audio = true;
         let name = match self.story.state.day.cmp(&53) {
             std::cmp::Ordering::Less => "SE_9614",
             std::cmp::Ordering::Equal => "SE_9616",
@@ -604,6 +673,8 @@ impl Player {
         self.preview = save.thumbnail;
         self.scene.restore(save.scene)?;
         self.story = save.story;
+        self.text_changed = true;
+        self.discard_audio = true;
         self.set_scene_context(self.story.event)?;
         self.mode = Mode::Story;
         self.movie = None;
@@ -616,6 +687,7 @@ impl Player {
     }
     fn open_options(&mut self, pixels: &mut [u8]) -> Result<()> {
         let mut options = Options::open(&self.edition.dir)?;
+        options.font.set_fonts(&self.fonts);
         options.values = self.values;
         options.draw(pixels)?;
         self.from_title = self.mode == Mode::Title;
@@ -663,6 +735,7 @@ impl Player {
             }
             Outcome::Extras => {
                 let mut extras = Extras::open(&self.edition.dir, &self.system.progress)?;
+                extras.fonts = self.fonts.clone();
                 self.mode = Mode::Extras;
                 extras.draw(pixels)?;
                 self.extras = Some(extras);
@@ -680,12 +753,24 @@ impl Player {
         self.paint(pixels)?;
         Ok(true)
     }
+    #[cfg(not(target_arch = "wasm32"))]
+    pub fn background(&self) -> Option<crate::gpu::Background<'_>> {
+        if self.mode == Mode::Story && self.movie.is_none() {
+            self.scene.background()
+        } else {
+            None
+        }
+    }
+    pub fn menu_enabled(&self, key: &str) -> bool {
+        self.mode == Mode::Story && self.movie.is_none() && (key != "F9" || self.quick.is_some())
+    }
     pub fn shortcut(&mut self, key: &str, pixels: &mut [u8], mixer: &mut Mixer) -> Result<bool> {
         if self.mode != Mode::Story || self.movie.is_some() {
             return Ok(false);
         }
         self.from_title = false;
         match key {
+            "PageUp" => return self.input(Action::PageUp, pixels, mixer),
             "F5" => {
                 self.capture(pixels);
                 self.quick = Some(self.snapshot());
@@ -762,6 +847,7 @@ impl Player {
                 Action::Back | Action::Confirm | Action::Pointer(_, _, true)
             ) {
                 self.movie = None;
+                self.discard_audio = true;
                 self.paint(pixels)?;
                 return Ok(true);
             }
@@ -952,6 +1038,7 @@ impl Player {
                 return Ok(true);
             }
             self.story.choices.clear();
+            self.text_changed = true;
         } else if !matches!(action, Action::Confirm | Action::Pointer(_, _, true)) {
             return Ok(false);
         }
@@ -965,6 +1052,7 @@ impl Player {
     }
     fn resume_text(&mut self, mixer: &mut Mixer) {
         if self.story.waiting {
+            self.text_changed = true;
             self.story.waiting = false;
             if self.story.continuation {
                 self.story.revealed = self.text_len();
@@ -981,6 +1069,37 @@ impl Player {
         self.story.main.delay = 0;
         self.reveal = 0;
     }
+    fn update_text(&mut self) {
+        if !self.text_changed || !self.text.enabled() {
+            return;
+        }
+        self.text_changed = false;
+        self.text.clear();
+        self.translated = DisplayText::default();
+        let cursor = &self.story.main;
+        self.translated
+            .choices
+            .resize(self.story.choices.len(), None);
+        let mut request = |slot, source: &str| {
+            if let Some(value) = self.text.request(slot, &cursor.name, cursor.offset, source) {
+                self.translated.replace(slot, value);
+            }
+        };
+        if !self.story.lines.is_empty() {
+            if let Some(name) = self
+                .edition
+                .calendar
+                .speakers
+                .get(self.story.speaker.trailing_zeros() as usize)
+            {
+                request(Slot::Speaker, name);
+            }
+            request(Slot::Dialogue, &self.story.lines.join("\n"));
+        }
+        for (i, label) in self.story.choices.iter().enumerate() {
+            request(Slot::Choice(i), label);
+        }
+    }
     fn text_len(&self) -> usize {
         self.story.lines.iter().map(|l| l.chars().count()).sum()
     }
@@ -990,6 +1109,9 @@ impl Player {
         )
     }
     fn paint(&mut self, pixels: &mut [u8]) -> Result<()> {
+        if self.mode == Mode::Story {
+            self.update_text();
+        }
         if self.mode == Mode::Calendar {
             return self.edition.calendar.draw(
                 self.calendar.as_ref().ok_or_else(invalid)?,
@@ -1010,6 +1132,7 @@ impl Player {
                 &mut self.font_pack,
                 &["ch42px0.fnt", "ch42px1.fnt", "ch42px2.fnt"],
             )?);
+            self.font.as_mut().unwrap().set_fonts(&self.fonts);
         }
         let font = self.font.as_ref().unwrap();
         if self.mode == Mode::Story {
@@ -1036,10 +1159,19 @@ impl Player {
                     .speakers
                     .get(self.story.speaker.trailing_zeros() as usize)
                 {
-                    font.line(pixels, name, 204, 746);
+                    font.line(
+                        pixels,
+                        self.translated.name.as_deref().unwrap_or(name),
+                        204,
+                        746,
+                    );
                 }
                 let mut remaining = self.visible();
-                for (row, line) in self.story.lines.iter().enumerate() {
+                let lines = self.translated.lines.as_ref().unwrap_or(&self.story.lines);
+                if self.translated.lines.is_some() && remaining >= self.text_len() {
+                    remaining = usize::MAX;
+                }
+                for (row, line) in lines.iter().enumerate() {
                     let end = line
                         .char_indices()
                         .nth(remaining)
@@ -1051,7 +1183,13 @@ impl Player {
             for (i, label) in self.story.choices.iter().enumerate() {
                 let y = 360 + i as i32 * 75;
                 self.ui.draw(pixels, 92, 960, y + 37)?;
-                font.line(pixels, label, 680, y + 6);
+                let display = self
+                    .translated
+                    .choices
+                    .get(i)
+                    .and_then(Option::as_deref)
+                    .unwrap_or(label);
+                font.line(pixels, display, 680, y + 6);
                 if i == self.story.selected {
                     font.line(pixels, ">", 620, y + 6);
                 }
@@ -1155,6 +1293,11 @@ impl Player {
         Ok(())
     }
     pub fn advance(&mut self, frames: u32, pixels: &mut [u8], mixer: &mut Mixer) -> Result<bool> {
+        let mut translated = false;
+        while let Some((slot, value)) = self.text.poll() {
+            self.translated.replace(slot, value);
+            translated = true;
+        }
         if let Some(extras) = &mut self.extras {
             extras.update_audio(mixer)?;
             return extras.advance(frames, pixels);
@@ -1195,7 +1338,7 @@ impl Player {
         if self.mode != Mode::Story {
             return Ok(false);
         }
-        let mut dirty = self.scene.tick(frames);
+        let mut dirty = self.scene.tick(frames) || translated;
         if let Some(mut sub) = self.story.sub.take() {
             sub.tick(frames);
             let (changed, ended) = self.run(&mut sub, true, pixels, mixer)?;
@@ -1276,6 +1419,7 @@ impl Player {
                         }
                     }
                     self.story.append_message(op.command.text()?);
+                    self.text_changed = true;
                     if self.story.continuation {
                         self.story.waiting = true;
                         self.reveal = if self.skip { u32::MAX } else { 1 };
@@ -1328,6 +1472,7 @@ impl Player {
                 }
                 34 | 35 => {
                     self.story.lines.clear();
+                    self.text_changed = true;
                     self.story.revealed = 0;
                     self.story.continuation = false;
                     self.story.speaker = get(0, 0);
@@ -1431,6 +1576,7 @@ impl Player {
                     }
                     self.story.selected = 0;
                     self.story.waiting = !self.story.choices.is_empty();
+                    self.text_changed = true;
                     dirty = true;
                 }
                 68 => {

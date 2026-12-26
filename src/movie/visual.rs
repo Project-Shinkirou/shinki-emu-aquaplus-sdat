@@ -1,7 +1,11 @@
-//! MPEG-4 Visual (mp4v) is distinct from the AVC movies handled by CoreKit.
+//! Streaming MP4 playback. Only Windows can use CoreKit's default AVC device.
 use super::{H, RATE, W};
 use crate::{invalid, Result};
 use oxideav_mpeg4video::{decoder::Mpeg4VideoDecoder, framestore::DecodedFrame};
+use rust_h264::{
+    decoder::{Frame, OrderedDecoder},
+    nal::{parse_avcc, parse_avcc_config},
+};
 use std::{
     collections::VecDeque,
     fs::File,
@@ -11,20 +15,72 @@ use std::{
     thread::{self, JoinHandle},
 };
 use symphonia::core::{
-    codecs::video::well_known::CODEC_ID_MPEG4,
+    codecs::video::well_known::{CODEC_ID_H264, CODEC_ID_MPEG4},
     formats::{probe::Hint, TrackType},
     io::MediaSourceStream,
 };
 
+enum Picture {
+    Visual(DecodedFrame),
+    Avc(Frame, i64),
+}
+impl Picture {
+    fn pts(&self) -> i64 {
+        match self {
+            Self::Visual(f) => f.pts().unwrap_or(0),
+            Self::Avc(_, t) => *t,
+        }
+    }
+}
+enum Decoder {
+    Visual(Box<Mpeg4VideoDecoder>),
+    Avc(Box<OrderedDecoder<i64>>, usize),
+}
+impl Decoder {
+    fn decode(
+        &mut self,
+        packet: Option<(&[u8], i64)>,
+        mut emit: impl FnMut(Picture) -> bool,
+    ) -> Result<bool> {
+        match self {
+            Self::Visual(d) => {
+                let frames = if let Some((bytes, t)) = packet {
+                    d.decode_with_pts(bytes, Some(t)).map_err(Error::other)?
+                } else {
+                    d.flush()
+                };
+                Ok(frames.into_iter().all(|frame| emit(Picture::Visual(frame))))
+            }
+            Self::Avc(d, length) => {
+                let mut send = |(frame, t)| emit(Picture::Avc(frame, t));
+                let Some((bytes, t)) = packet else {
+                    return Ok(d.flush_with_meta().into_iter().all(send));
+                };
+                for nal in parse_avcc(bytes, *length) {
+                    if !d
+                        .decode_nal_with_meta(&nal, t)
+                        .map_err(Error::other)?
+                        .into_iter()
+                        .all(&mut send)
+                    {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+        }
+    }
+}
+
 enum Packet {
-    Picture(DecodedFrame),
+    Picture(Picture),
     Sound(Vec<f32>),
 }
 pub(super) struct Visual {
     rx: Option<Receiver<Packet>>,
     worker: Option<JoinHandle<Result<()>>>,
     pcm: VecDeque<f32>,
-    video: VecDeque<DecodedFrame>,
+    video: VecDeque<Picture>,
     clock: i64,
     width: usize,
     height: usize,
@@ -44,7 +100,8 @@ impl Visual {
             .as_ref()
             .and_then(|p| p.video())
             .ok_or_else(invalid)?;
-        if video.codec != CODEC_ID_MPEG4 {
+        let avc = video.codec == CODEC_ID_H264 && cfg!(any(not(windows), feature = "portable-avc"));
+        if !avc && video.codec != CODEC_ID_MPEG4 {
             return Ok(None);
         }
         let width = usize::from(video.width.ok_or_else(invalid)?);
@@ -54,10 +111,22 @@ impl Visual {
         }
         let id = track.id;
         let time = track.time_base.ok_or_else(invalid)?;
-        let mut decoder = Mpeg4VideoDecoder::new();
-        for data in &video.extra_data {
-            decoder.decode(&data.data).map_err(Error::other)?;
-        }
+        let mut decoder = if avc {
+            let config = parse_avcc_config(&video.extra_data.first().ok_or_else(invalid)?.data)
+                .map_err(Error::other)?;
+            // WA High Profile tracks use two reordered frames. Keep four to bound memory.
+            let mut d = Box::new(OrderedDecoder::with_max_depth(4));
+            for nal in config.sps_nals.iter().chain(&config.pps_nals) {
+                d.decode_nal_with_meta(nal, 0).map_err(Error::other)?;
+            }
+            Decoder::Avc(d, config.length_size)
+        } else {
+            let mut d = Box::new(Mpeg4VideoDecoder::new());
+            for data in &video.extra_data {
+                d.decode(&data.data).map_err(Error::other)?;
+            }
+            Decoder::Visual(d)
+        };
         let sound = if let Some(track) = format.default_track(TrackType::Audio) {
             let params = track
                 .codec_params
@@ -87,7 +156,7 @@ impl Visual {
         let silent = sound.is_none();
         let (sender, rx) = sync_channel(6);
         let worker = thread::Builder::new()
-            .name("sdat-mp4v".into())
+            .name("sdat-mp4".into())
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
                 let mut sound = sound;
@@ -96,13 +165,10 @@ impl Visual {
                         let stamp = time.calc_time(packet.pts).ok_or_else(invalid)?.as_nanos()
                             * i128::from(RATE)
                             / 1_000_000_000;
-                        for frame in decoder
-                            .decode_with_pts(&packet.data, Some(stamp as i64))
-                            .map_err(Error::other)?
-                        {
-                            if sender.send(Packet::Picture(frame)).is_err() {
-                                return Ok(());
-                            }
+                        if !decoder.decode(Some((&packet.data, stamp as i64)), |f| {
+                            sender.send(Packet::Picture(f)).is_ok()
+                        })? {
+                            return Ok(());
                         }
                     } else if let Some((_, layout, audio)) =
                         sound.as_mut().filter(|v| v.0 == packet.track_id)
@@ -138,11 +204,7 @@ impl Visual {
                         }
                     }
                 }
-                for frame in decoder.flush() {
-                    if sender.send(Packet::Picture(frame)).is_err() {
-                        break;
-                    }
-                }
+                decoder.decode(None, |f| sender.send(Packet::Picture(f)).is_ok())?;
                 Ok(())
             })?;
         Ok(Some(Self {
@@ -171,7 +233,7 @@ impl Visual {
                         .take()
                         .unwrap()
                         .join()
-                        .map_err(|_| Error::other("mp4v decoder panicked"))??;
+                        .map_err(|_| Error::other("MP4 decoder panicked"))??;
                 }
             }
         }
@@ -179,11 +241,7 @@ impl Visual {
             self.clock += i64::from(frames) * 800;
         }
         let mut latest = None;
-        while self
-            .video
-            .front()
-            .is_some_and(|v| v.pts().unwrap_or(0) <= self.clock)
-        {
+        while self.video.front().is_some_and(|v| v.pts() <= self.clock) {
             latest = self.video.pop_front();
         }
         if let Some(frame) = latest {
@@ -208,18 +266,35 @@ impl Drop for Visual {
         }
     }
 }
-fn blit(frame: &DecodedFrame, dst: &mut [u8], width: usize, height: usize) -> Result<()> {
+fn blit(frame: &Picture, dst: &mut [u8], width: usize, height: usize) -> Result<()> {
+    let (stride, rows, y, cb, cr) = match frame {
+        Picture::Visual(f) if f.bits_per_pixel() == 8 => (
+            f.width(),
+            f.height(),
+            f.luma_samples(),
+            f.cb_samples(),
+            f.cr_samples(),
+        ),
+        Picture::Avc(f, _) if f.bit_depth == 8 && f.chroma_height() * 2 == f.height => (
+            f.width as usize,
+            f.height as usize,
+            f.y.as_slice(),
+            f.u.as_slice(),
+            f.v.as_slice(),
+        ),
+        _ => return Err(invalid()),
+    };
     if dst.len() != width * height * 4
-        || frame.width() < width
-        || frame.height() < height
-        || frame.bits_per_pixel() != 8
+        || stride < width
+        || rows < height
+        || !stride.is_multiple_of(2)
+        || !height.is_multiple_of(2)
+        || y.len() < stride * height
+        || cb.len() < stride * height / 4
+        || cr.len() < stride * height / 4
     {
         return Err(invalid());
     }
-    let stride = frame.width();
-    let y = frame.luma_samples();
-    let cb = frame.cb_samples();
-    let cr = frame.cr_samples();
     let clamp = |v: i32| ((v + 128) >> 8).clamp(0, 255) as u8;
     for (j, row) in dst.chunks_exact_mut(width * 4).enumerate() {
         for (i, p) in row.as_chunks_mut::<4>().0.iter_mut().enumerate() {

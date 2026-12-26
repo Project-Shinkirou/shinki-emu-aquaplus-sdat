@@ -140,11 +140,23 @@ Public references: [Steam script patch, ENG path](https://github.com/JuicyStando
 | WA-TALK | Select an encounter, wait for its introduction, choose a topic | The table supplies the preamble and the selected conversation | P29020 → P29030 → topic selection → P20110; subsequent day entered |
 | WA-END | Continue a disposable playthrough into February | Event completion updates global progress independently of manual slots | S10060, WA_ed, return to title and earned gallery access; other endings unverified |
 | WA-EXTRA | Reopen the earned system data | Show unlocked and locked content separately | Captured album, locked thumbnail, unlocked ending preview and music list. All-clear voice page not reached |
+| WA-CONFIG | Host font override, fallback, speed and volume settings | Apply settings without changing the game files | Windows Manager, 960×540 at a 30 FPS limit |
+| WA-WEB | Chrome, isolated pthread worker, read-only Steam files, clocked null PCM | Title, new game, save, load, pause, resume, close | Rendered dialogue and an isolated quick save; PCM consumption stopped while paused |
+
+## Manager integration
+
+Use a Manager build containing [the aquaplus-sdat family](https://github.com/Project-Shinkirou/ShinkiEMU/commit/6a3c5493a9758b348fac4f7d15ba8bbeee6a2c5f). Point it at the installation directory containing both `Data` and the matching Steam executable. No game content ships with the core.
+
+The session menu provides quick save/load, save/load slots, auto, skip, backlog and settings during story playback. Native settings accept absolute paths to an optional primary and fallback font. Speed and volume values of `-1` retain the in-game settings. Translation affects displayed dialogue, speakers and choices, not saved source text or script offsets.
+
+Native hosts can filter opaque backgrounds and CGs through the GPU scene service. Characters and text are still composed on the CPU. Web uses CPU frames in an isolated worker and stores saves under `aquaplus-sdat/`. Windows uses CoreKit for AVC by default; other platforms use a portable decoder. iOS and OpenHarmony assets are assembly inputs, not directly installable apps.
+
+For Luau `ctx.transform`, `script.extract` takes `Script.sdat` and `{}` or a `script` filename filter. `script.replace` takes an `edits` array: copy each extracted `script`, `offset`, `kind` and exact `text`, then add `replacement`. Preserve script control sequences. Apply to a separate game copy; changing instruction lengths can invalidate existing save offsets.
 
 ## Checkpoint
 
 `WA1-CHN`, original Win32 reference, x86-64 Manager. Baseline `e7e5354` was the first package, before font padding, audio clock and UV corrections. The engine reads the matching Steam program's native data sections without executing it. The day table (`5CC398`) contains 686 encounter records for days 4–119. The nine topic tables resolve 305 panel references. The prologue tests use the original `Script.sdat` and isolated saves, never a modified script or pre-unlocked system file.
 
-The release-specific policy lives in `white_album/`. Other releases need independent evidence for their table layouts. Remaining acceptance work: compare every route, unlock, effect, pose and timing branch against the original, including the five references absent from this sample. Verify audible playback and non-Windows targets separately. No publisher or hosted CI run is part of this local validation.
+The release-specific policy lives in `white_album/`. Other releases need independent evidence for their table layouts. Remaining acceptance work: compare every route, unlock, effect, pose and timing branch against the original, including the five references absent from this sample. Device audio, mobile assembly and hardware-specific filters require separate validation.
 
-CoreKit owns host communication, PCM output and the video worker. The producer owns the VM clock, input semantics, package decoding and rendering. The White Album module owns edition selection, event/panel rules, title, options and narrative state. No original save or asset belongs in this repository.
+CoreKit owns host communication, PCM output and packaging. The producer owns the VM clock, input semantics, package decoding and rendering. The White Album module owns edition selection, event/panel rules, title, options and narrative state. No original save or asset belongs in this repository.

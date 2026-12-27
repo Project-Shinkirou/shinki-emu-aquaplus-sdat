@@ -69,6 +69,7 @@ pub(super) struct SceneState {
 pub(super) struct Scene {
     pub state: SceneState,
     backgrounds: Archive,
+    preload: crate::archive::Preload<String, Image>,
     masks: Archive,
     portraits: Portraits,
     palettes: Palettes,
@@ -83,6 +84,7 @@ impl Scene {
     pub fn open(root: &Path, tint: [u8; 768]) -> Result<Self> {
         Ok(Self {
             state: SceneState::default(),
+            preload: Default::default(),
             backgrounds: Archive::open(&root.join("Data/Game/BG.pck"))?,
             masks: Archive::open(&root.join("Data/PatternFade.pck"))?,
             portraits: super::edition::Edition::portraits(root)?,
@@ -143,6 +145,63 @@ impl Scene {
     }
     pub fn set_context(&mut self, day: u32, place: Option<u32>, overrides: &[(u32, u32)]) {
         self.state.context = Context::new(day, place, overrides);
+    }
+
+    // While waiting for input, look only at the next straight-line commands.
+    // A different branch, costume or time of day cannot consume a stale entry.
+    pub fn prefetch(&mut self, mut code: &[u8], mut time: i32) {
+        let mut actor = false;
+        let mut image = false;
+        for _ in 0..32 {
+            let Ok(op) = Instruction::read(&mut code) else {
+                break;
+            };
+            let Token::Symbol(tag) = op.command else {
+                break;
+            };
+            let mut args = [0; 16];
+            if op.args.len() > args.len() {
+                break;
+            }
+            for (slot, arg) in args.iter_mut().zip(op.args.iter()) {
+                let Token::Integer(n) = arg else {
+                    return;
+                };
+                *slot = *n;
+            }
+            match tag {
+                48 => time = args[0],
+                22..=24 if !image => {
+                    let number = args[1];
+                    let variant = args[2];
+                    let name = if tag == 24 {
+                        format!("v{number:04}{variant}.tex")
+                    } else {
+                        format!("s{number:02}{time}{variant}.tex")
+                    };
+                    self.preload
+                        .start(name.clone(), &mut self.backgrounds, &name, |bytes| {
+                            Image::load(&bytes)
+                        });
+                    image = true;
+                }
+                32 if !actor && op.args.len() >= 4 => {
+                    let Ok(resolved) = self.state.context.resolve(args[0], args[1]) else {
+                        break;
+                    };
+                    args[1] = resolved;
+                    if let Ok(pose) = wardrobe::pose(&args) {
+                        self.portraits.prefetch(pose);
+                    }
+                    actor = true;
+                }
+                7 | 17 | 19..=45 | 50..=60 => (),
+                _ => break,
+            }
+            if actor && image {
+                break;
+            }
+        }
     }
 
     // Mode 3 stages the actor for the next background or C command.
@@ -213,7 +272,10 @@ impl Scene {
                 }
                 self.fade = Motion::default();
                 self.fade.set(1.0, duration);
-                let mut image = Image::load(&self.backgrounds.read(&name)?)?;
+                let mut image = match self.preload.take(&name) {
+                    Some(image) => image,
+                    None => Image::load(&self.backgrounds.read(&name)?)?,
+                };
                 let lighting = if get(10, 0) == 1 {
                     self.palettes.select(&name, time, light)
                 } else {
@@ -352,7 +414,7 @@ impl Scene {
         img.background(x, y)
     }
 
-    pub fn draw(&self, pixels: &mut [u8]) {
+    pub fn draw(&mut self, pixels: &mut [u8]) {
         let s = &self.state;
         let (mut dx, mut dy) = (s.x.value(), s.y.value());
         if s.shake[2] > 0 {
@@ -364,15 +426,7 @@ impl Scene {
         if let Some(img) = &self.bg {
             let rgba = img.pixels();
             if let Some((x, y)) = self.crop(img, dx, dy) {
-                let origin = (y * img.w + x) * 4;
-                if img.w == W {
-                    pixels.copy_from_slice(&rgba[origin..origin + W * H * 4]);
-                } else {
-                    for (j, row) in pixels.as_chunks_mut::<{ W * 4 }>().0.iter_mut().enumerate() {
-                        let start = origin + j * img.w * 4;
-                        row.copy_from_slice(&rgba[start..start + W * 4]);
-                    }
-                }
+                self.portraits.draw_crop(pixels, img, x, y);
             } else {
                 let (sn, cs) = s.rotation.value().to_radians().sin_cos();
                 let sx = 100.0 / s.zx.value().max(1.0);
@@ -389,13 +443,14 @@ impl Scene {
                         p.copy_from_slice(&rgba[k..k + 4]);
                     }
                 }
+                self.portraits.draw_full(pixels);
             }
         } else {
             for p in pixels.as_chunks_mut::<4>().0 {
                 p.copy_from_slice(&[0, 0, 0, 255]);
             }
+            self.portraits.draw_full(pixels);
         }
-        self.portraits.draw(pixels);
         if let Some(cut) = &self.cut {
             cut.blit(
                 pixels,

@@ -56,3 +56,62 @@ impl Archive {
         Ok(data)
     }
 }
+
+// One speculative decode per archive. Never execute a script instruction or
+// mutate game state here. Join before unloading the core, including on error.
+pub(crate) struct Preload<K, T>(Option<(K, std::thread::JoinHandle<Result<T>>)>);
+
+impl<K, T> Default for Preload<K, T> {
+    fn default() -> Self {
+        Self(None)
+    }
+}
+
+impl<K: PartialEq, T: Send + 'static> Preload<K, T> {
+    pub fn start(
+        &mut self,
+        key: K,
+        archive: &mut Archive,
+        name: &str,
+        decode: impl FnOnce(Vec<u8>) -> Result<T> + Send + 'static,
+    ) {
+        if let Some((current, worker)) = &self.0 {
+            if current == &key || !worker.is_finished() {
+                return;
+            }
+        }
+        if !archive
+            .entries
+            .get(name.to_ascii_lowercase().as_bytes())
+            .is_some_and(|(_, size)| *size <= 64 * 1024 * 1024)
+        {
+            return;
+        }
+        let Ok(bytes) = archive.read(name) else {
+            return;
+        };
+        if let Some((_, finished)) = self.0.take() {
+            let _ = finished.join();
+        }
+        if let Ok(worker) = std::thread::Builder::new()
+            .name("sdat-decode".into())
+            .spawn(move || decode(bytes))
+        {
+            self.0 = Some((key, worker));
+        }
+    }
+    pub fn take(&mut self, key: &K) -> Option<T> {
+        if &self.0.as_ref()?.0 != key {
+            return None;
+        }
+        self.0.take()?.1.join().ok()?.ok()
+    }
+}
+
+impl<K, T> Drop for Preload<K, T> {
+    fn drop(&mut self) {
+        if let Some((_, worker)) = self.0.take() {
+            let _ = worker.join();
+        }
+    }
+}

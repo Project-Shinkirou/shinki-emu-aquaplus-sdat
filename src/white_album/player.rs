@@ -348,6 +348,12 @@ impl Player {
         self.apply_audio(mixer);
         self.title.start(pixels, mixer)
     }
+    pub fn movie_audio(&self) -> bool {
+        self.boot.as_ref().is_some_and(|b| b.movie.is_some())
+            || self.extras.as_ref().is_some_and(|e| e.movie.is_some())
+            || self.movie.is_some()
+    }
+
     pub fn audio(&mut self, mixer: &mut Mixer, stereo: &mut [f32]) {
         if let Some(movie) = self.boot.as_mut().and_then(|b| b.movie.as_mut()) {
             movie.audio(stereo);
@@ -367,6 +373,7 @@ impl Player {
         for (gain, value) in mixer.levels.iter_mut().zip(&self.values[4..7]) {
             *gain = GAIN[(*value).clamp(0, 16) as usize];
         }
+        mixer.playback.lock().unwrap().levels = mixer.levels;
     }
     fn event(&self, id: usize) -> Result<&Event> {
         let n = self.edition.events.len();
@@ -1594,6 +1601,9 @@ impl Player {
                     ))
                 }
             }
+        }
+        if !sub && self.story.waiting && !self.skip && !self.high_skip {
+            self.scene.prefetch(&code[cursor.offset..], cursor.time);
         }
         Ok((dirty, false))
     }

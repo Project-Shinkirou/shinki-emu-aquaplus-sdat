@@ -28,9 +28,9 @@ pub(super) struct Region {
     pub uv: [f32; 4],
 }
 
-struct Mesh {
-    points: Vec<[f32; 2]>,
-    triangles: Vec<[u16; 3]>,
+pub(super) struct Mesh {
+    pub(super) points: Vec<[f32; 2]>,
+    pub(super) triangles: Vec<[u16; 3]>,
 }
 
 impl Mesh {
@@ -302,7 +302,22 @@ impl Model {
         }
     }
 
-    pub fn draw(&self, atlas: &Atlas, pixels: &mut [u8], mouth: Option<u32>) {
+    pub fn mouth_rows(&self, id: u32, rows: &mut std::ops::Range<usize>) {
+        for layer in self.layers.iter().filter(|l| l.id == id) {
+            for &[_, y] in &self.surfaces[layer.surface].positions {
+                rows.start = rows.start.min(y.floor() as usize);
+                rows.end = rows.end.max((y.ceil() as usize).min(H));
+            }
+        }
+    }
+
+    pub fn draw(
+        &self,
+        atlas: &Atlas,
+        pixels: &mut [u8],
+        mouth: Option<u32>,
+        rows: std::ops::Range<usize>,
+    ) {
         for layer in &self.layers {
             let opacity = if Some(layer.id) == mouth {
                 1.0
@@ -319,9 +334,9 @@ impl Model {
                 pixels,
                 layer.region,
                 opacity,
-                &mesh.points,
+                mesh,
                 &surface.positions,
-                &mesh.triangles,
+                rows.clone(),
             );
         }
     }

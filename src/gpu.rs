@@ -23,7 +23,7 @@ use std::sync::OnceLock;
 pub(crate) struct BackgroundImage {
     pub(crate) w: usize,
     pub(crate) h: usize,
-    rgba: OwnedPixelBuffer,
+    pub(crate) rgba: OwnedPixelBuffer,
     #[cfg(not(target_arch = "wasm32"))]
     opaque: OnceLock<bool>,
 }
@@ -105,25 +105,7 @@ impl Background<'_> {
             top = 0;
             end = H;
         }
-        let mut rgba = vec![0; (end - top) * W * 4];
-        for (i, dest) in rgba.as_chunks_mut::<{ W * 4 }>().0.iter_mut().enumerate() {
-            let row = rows[top + i].as_slice();
-            let base = self.row(top + i);
-            if row == base {
-                continue;
-            }
-            for ((dst, src), bg) in dest
-                .as_chunks_mut::<4>()
-                .0
-                .iter_mut()
-                .zip(row.as_chunks::<4>().0)
-                .zip(base.as_chunks::<4>().0)
-            {
-                if src != bg {
-                    *dst = [src[0], src[1], src[2], 255];
-                }
-            }
-        }
+        let rgba = self.mask(pixels, 0..W, top..end);
         let height = (end - top) as u32;
         let texture = TextureFrame {
             width: W as u32,
@@ -133,6 +115,31 @@ impl Background<'_> {
         let y = top as u32 * raster.height / H as u32;
         let h = height * raster.height / H as u32;
         Some((texture, RectI::new(0, y as i32, raster.width, h)))
+    }
+    fn mask(&self, pixels: &[u8], x: std::ops::Range<usize>, y: std::ops::Range<usize>) -> Vec<u8> {
+        let stride = x.len() * 4;
+        let mut rgba = vec![0; stride * y.len()];
+        let cols = x.start * 4..x.end * 4;
+        for (row, dest) in y.zip(rgba.chunks_exact_mut(stride)) {
+            let start = row * W * 4 + cols.start;
+            let src = &pixels[start..start + stride];
+            let base = &self.row(row)[cols.clone()];
+            if src == base {
+                continue;
+            }
+            for ((dst, src), bg) in dest
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(src.as_chunks::<4>().0)
+                .zip(base.as_chunks::<4>().0)
+            {
+                if src != bg {
+                    *dst = [src[0], src[1], src[2], 255];
+                }
+            }
+        }
+        rgba
     }
 }
 
@@ -145,11 +152,87 @@ struct Resident {
 }
 
 #[cfg(not(target_arch = "wasm32"))]
+struct Overlay {
+    patch_pixels: usize,
+    id: String,
+    background: String,
+    origin: (usize, usize),
+    top: usize,
+    destination: RectI,
+    pixels: Vec<u8>,
+    raster: Extent,
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+impl Overlay {
+    // Compare the final canvas, including the UI. A skipped presentation
+    // may span several game ticks, so only the last submitted image is valid.
+    fn update(
+        &mut self,
+        bg: &Background<'_>,
+        pixels: &[u8],
+        commands: &mut Vec<SceneCommand>,
+    ) -> bool {
+        let stride = W * 4;
+        let mut x = std::ops::Range { start: W, end: 0 };
+        let mut y = std::ops::Range { start: H, end: 0 };
+        for (i, (old, new)) in self
+            .pixels
+            .chunks_exact(stride)
+            .zip(pixels.chunks_exact(stride))
+            .enumerate()
+        {
+            if old == new {
+                continue;
+            }
+            if i < self.top
+                || i >= self.top
+                    + self.destination.height as usize * H / self.raster.height as usize
+            {
+                return false;
+            }
+            y.start = y.start.min(i);
+            y.end = i + 1;
+            // 16-pixel blocks keep the common unchanged runs vectorizable.
+            let blocks = || old.as_chunks::<64>().0.iter().zip(new.as_chunks::<64>().0);
+            let left = blocks().position(|(a, b)| a != b).unwrap() * 16;
+            let right = W - blocks().rev().position(|(a, b)| a != b).unwrap() * 16;
+            x.start = x.start.min(left);
+            x.end = x.end.max(right);
+        }
+        if !y.is_empty() {
+            // The retained renderer bounds outstanding patches by the base
+            // texture size. A full region update replaces the base in place.
+            let height = self.destination.height as usize * H / self.raster.height as usize;
+            self.patch_pixels += x.len() * y.len();
+            if self.patch_pixels >= W * height {
+                x = 0..W;
+                y = self.top..self.top + height;
+                self.patch_pixels = 0;
+            }
+            commands.push(SceneCommand::UpdateTextureRegion {
+                resource_id: self.id.clone(),
+                x: x.start as u32,
+                y: (y.start - self.top) as u32,
+                width: x.len() as u32,
+                height: y.len() as u32,
+                rgba8: bg.mask(pixels, x.clone(), y.clone()).into(),
+            });
+            for row in y {
+                let range = row * stride + x.start * 4..row * stride + x.end * 4;
+                self.pixels[range.clone()].copy_from_slice(&pixels[range]);
+            }
+        }
+        true
+    }
+}
+
+#[cfg(not(target_arch = "wasm32"))]
 pub(crate) struct Gpu {
     output: SceneOutput,
     logical: Extent,
     resident: Option<Resident>,
-    overlay: Option<(String, Extent)>,
+    overlay: Option<Overlay>,
     columns: Vec<usize>,
 }
 
@@ -261,40 +344,49 @@ impl Gpu {
         let crop = RectI::new(bg.x as i32, bg.y as i32, W as u32, H as u32);
         commands.push(SceneCommand::Sprite {
             id: "background".into(),
-            texture_id,
+            texture_id: texture_id.clone(),
             source: Some(crop),
             destination: RectI::new(0, 0, raster.width, raster.height),
             opacity: 1.0,
             blend: BlendMode::Alpha,
         });
-        let foreground = can_layer.then(|| bg.foreground(pixels, raster)).flatten();
-        // Resource IDs survive scene submissions. A resize needs a new ID:
-        // releasing and uploading the same ID in one frame is also invalid.
-        let mut overlay = None;
-        if let Some((frame, destination)) = foreground {
-            let size = Extent {
-                width: frame.width,
-                height: frame.height,
-            };
-            let id = if let Some((id, _)) = self.overlay.as_ref().filter(|(_, old)| *old == size) {
-                commands.push(SceneCommand::UpdateTextureRegion {
-                    resource_id: id.clone(),
-                    x: 0,
-                    y: 0,
-                    width: size.width,
-                    height: size.height,
-                    rgba8: frame.rgba8,
+        let mut overlay = self.overlay.take();
+        let reused = can_layer
+            && overlay.as_mut().is_some_and(|old| {
+                old.raster == raster
+                    && old.background == texture_id
+                    && old.origin == (bg.x, bg.y)
+                    && old.update(&bg, pixels, &mut commands)
+            });
+        if !reused {
+            if let Some(old) = overlay.take() {
+                commands.push(SceneCommand::ReleaseResource {
+                    resource_id: old.id,
                 });
-                id.clone()
-            } else {
+            }
+            if let Some((frame, destination)) =
+                can_layer.then(|| bg.foreground(pixels, raster)).flatten()
+            {
                 let id = format!("sdat/overlay/{sequence}");
                 commands.push(SceneCommand::UploadTexture {
                     resource_id: id.clone(),
                     frame,
                 });
-                id
-            };
-            overlay = Some((id.clone(), size));
+                overlay = Some(Overlay {
+                    patch_pixels: 0,
+                    id,
+                    background: texture_id,
+                    origin: (bg.x, bg.y),
+                    top: destination.y as usize * H / raster.height as usize,
+                    destination,
+                    raster,
+                    pixels: pixels.to_vec(),
+                });
+            }
+        }
+        if let Some(layer) = &overlay {
+            let id = layer.id.clone();
+            let destination = layer.destination;
             commands.push(if sampled {
                 SceneCommand::SampledSprite {
                     id: "foreground".into(),
@@ -317,11 +409,6 @@ impl Gpu {
                 }
             });
         }
-        if let Some((id, _)) = self.overlay.as_ref().filter(|_| self.overlay != overlay) {
-            commands.push(SceneCommand::ReleaseResource {
-                resource_id: id.clone(),
-            });
-        }
         let frame = SceneFrame {
             sequence,
             width: raster.width,
@@ -340,6 +427,89 @@ impl Gpu {
 mod tests {
     use super::*;
     use crate::presentation::SIZE;
+
+    #[test]
+    fn overlay_updates_restore_background_and_follow_skipped_frames() {
+        let image = BackgroundImage::from(Image {
+            w: W,
+            h: H,
+            rgba: vec![255; W * H * 4],
+        });
+        let bg = image.background(0, 0).unwrap();
+        let mut pixels = image.pixels().to_vec();
+        let mut layer = Overlay {
+            patch_pixels: 0,
+            id: "test".into(),
+            background: "bg".into(),
+            origin: (0, 0),
+            top: 100,
+            destination: RectI::new(0, 200, (W * 2) as u32, 40),
+            pixels: pixels.clone(),
+            raster: Extent {
+                width: (2 * W) as u32,
+                height: (2 * H) as u32,
+            },
+        };
+        let mut commands = Vec::new();
+        let offset = (W * 104 + 35) * 4;
+        pixels[offset..offset + 4].copy_from_slice(&[1, 2, 3, 255]);
+        assert!(layer.update(&bg, &pixels, &mut commands));
+        let Some(SceneCommand::UpdateTextureRegion {
+            x,
+            y,
+            width,
+            height,
+            rgba8,
+            ..
+        }) = commands.pop()
+        else {
+            panic!()
+        };
+        assert_eq!((x, y, width, height), (32, 4, 16, 1));
+        assert_eq!(&rgba8.as_slice()[12..16], &[1, 2, 3, 255]);
+        assert!(layer.update(&bg, &pixels, &mut commands));
+        assert!(commands.is_empty());
+        pixels[offset..offset + 4].fill(255);
+        pixels[(W * 118 + 66) * 4] = 42;
+        assert!(layer.update(&bg, &pixels, &mut commands));
+        let Some(SceneCommand::UpdateTextureRegion {
+            rgba8,
+            width,
+            height,
+            ..
+        }) = commands.pop()
+        else {
+            panic!()
+        };
+        assert_eq!((width, height), (48, 15));
+        assert_eq!(&rgba8.as_slice()[12..16], &[0; 4]);
+        assert_eq!(rgba8.as_slice(), bg.mask(&pixels, 32..80, 104..119));
+        // Two overlapping partial writes exceed the retained budget.
+        for value in [7, 9] {
+            for row in 100..120 {
+                pixels[row * W * 4..(row * W + W * 3 / 4) * 4].fill(value);
+            }
+            assert!(layer.update(&bg, &pixels, &mut commands));
+        }
+        let Some(SceneCommand::UpdateTextureRegion {
+            x,
+            y,
+            width,
+            height,
+            rgba8,
+            ..
+        }) = commands.pop()
+        else {
+            panic!()
+        };
+        assert_eq!((x, y, width, height), (0, 0, W as u32, 20));
+        assert_eq!(rgba8.as_slice(), bg.mask(&pixels, 0..W, 100..120));
+        assert_eq!(layer.patch_pixels, 0);
+        commands.clear();
+        pixels[W * 120 * 4] = 0;
+        assert!(!layer.update(&bg, &pixels, &mut commands));
+        assert!(commands.is_empty());
+    }
 
     #[test]
     fn scrolling_background_only_replaces_changed_pixels() {

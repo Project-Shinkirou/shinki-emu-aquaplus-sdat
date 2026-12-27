@@ -1,8 +1,11 @@
 use crate::{invalid, take, word, Archive};
 use ogg::reading::PacketReader;
 use opus_decoder::OpusDecoder;
-use std::collections::BTreeMap;
 use std::io::{self, Cursor, ErrorKind, SeekFrom};
+use std::{
+    collections::BTreeMap,
+    sync::{Arc, Mutex},
+};
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum Bus {
@@ -15,8 +18,13 @@ pub struct Mixer {
     music: Archive,
     voice: Vec<Archive>,
     effects: Vec<Archive>,
-    tracks: BTreeMap<Bus, Track>,
     pub levels: [f32; 3],
+    pub(crate) playback: Arc<Mutex<Playback>>,
+}
+
+pub(crate) struct Playback {
+    tracks: BTreeMap<Bus, Track>,
+    pub(crate) levels: [f32; 3],
     paused: bool,
 }
 
@@ -26,9 +34,12 @@ impl Mixer {
             music,
             voice,
             effects,
-            tracks: BTreeMap::new(),
             levels: [1.0; 3],
-            paused: false,
+            playback: Arc::new(Mutex::new(Playback {
+                tracks: BTreeMap::new(),
+                levels: [1.0; 3],
+                paused: false,
+            })),
         }
     }
 
@@ -53,19 +64,23 @@ impl Mixer {
             })
             .ok_or_else(|| io::Error::new(ErrorKind::NotFound, name.to_owned()))??;
         let track = Track::open(bytes, looping)?;
-        self.tracks.insert(bus, track);
+        self.playback.lock().unwrap().tracks.insert(bus, track);
         Ok(())
     }
 
     pub fn pause_bgm(&mut self, paused: bool) {
-        self.paused = paused;
+        self.playback.lock().unwrap().paused = paused;
     }
     pub fn bgm_playing(&self) -> bool {
-        self.tracks.contains_key(&Bus::Music)
+        self.playback
+            .lock()
+            .unwrap()
+            .tracks
+            .contains_key(&Bus::Music)
     }
 
     pub fn play_bgm(&mut self, name: &str, looping: bool) -> io::Result<()> {
-        self.paused = false;
+        self.playback.lock().unwrap().paused = false;
         self.play(Bus::Music, name, looping)
     }
 
@@ -78,28 +93,36 @@ impl Mixer {
     }
 
     pub fn voice_playing(&self) -> bool {
-        self.tracks.contains_key(&Bus::Voice)
+        self.playback
+            .lock()
+            .unwrap()
+            .tracks
+            .contains_key(&Bus::Voice)
     }
 
     pub fn stop_bgm(&mut self) {
-        self.tracks.remove(&Bus::Music);
+        self.playback.lock().unwrap().tracks.remove(&Bus::Music);
     }
 
     pub fn stop_voice(&mut self) {
-        self.tracks.remove(&Bus::Voice);
+        self.playback.lock().unwrap().tracks.remove(&Bus::Voice);
     }
 
     pub fn stop_se(&mut self, channel: u32) {
-        self.tracks.remove(&Bus::Effect(channel));
+        self.playback
+            .lock()
+            .unwrap()
+            .tracks
+            .remove(&Bus::Effect(channel));
     }
 
     pub fn stop_all(&mut self) {
-        self.tracks.clear();
+        self.playback.lock().unwrap().tracks.clear();
     }
 
     pub(crate) fn gain(&mut self, channel: Option<u32>, level: i32, frames: u32, stop: bool) {
         let bus = channel.map_or(Bus::Music, Bus::Effect);
-        if let Some(track) = self.tracks.get_mut(&bus) {
+        if let Some(track) = self.playback.lock().unwrap().tracks.get_mut(&bus) {
             track.target = level.clamp(0, 255) as f32 / 255.0;
             track.ramp = frames.saturating_mul(800);
             track.stop = stop;
@@ -109,6 +132,14 @@ impl Mixer {
         }
     }
 
+    pub fn render(&mut self, stereo: &mut [f32]) {
+        let mut playback = self.playback.lock().unwrap();
+        playback.levels = self.levels;
+        playback.render(stereo);
+    }
+}
+
+impl Playback {
     /// Fill interleaved 48 kHz stereo PCM. A damaged stream ends independently.
     pub fn render(&mut self, stereo: &mut [f32]) {
         stereo.fill(0.0);

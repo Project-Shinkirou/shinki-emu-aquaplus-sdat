@@ -59,6 +59,10 @@ impl Game {
     pub fn generation(&self) -> u64 {
         self.generation
     }
+    pub fn playback(&self) -> Option<std::sync::Arc<std::sync::Mutex<crate::audio::Playback>>> {
+        (!self.player.movie_audio()).then(|| self.mixer.playback.clone())
+    }
+
     pub fn audio(&mut self, stereo: &mut [f32]) {
         self.player.audio(&mut self.mixer, stereo)
     }

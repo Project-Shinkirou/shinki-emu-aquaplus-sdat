@@ -767,7 +767,7 @@ impl Voice {
         for i in 50..=52 {
             sprite(&self.ui, dst, i, 0, 756)?;
         }
-        self.portraits.draw(dst);
+        self.portraits.draw_full(dst);
         self.ui.draw(dst, 46, 170, 66)?;
         self.ui.draw(dst, self.selected, 420, 900)?;
         self.ui.draw(dst, 53 + self.selected, 1460, 900)?;

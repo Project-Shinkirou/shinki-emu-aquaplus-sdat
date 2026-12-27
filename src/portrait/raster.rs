@@ -1,4 +1,7 @@
-use super::{model::Region, Atlas};
+use super::{
+    model::{Mesh, Region},
+    Atlas,
+};
 use crate::graphics::{H, W};
 
 #[derive(Clone, Copy)]
@@ -31,9 +34,9 @@ pub(super) fn draw(
     pixels: &mut [u8],
     region: Region,
     opacity: f32,
-    points: &[[f32; 2]],
+    mesh: &Mesh,
     positions: &[[f32; 2]],
-    triangles: &[[u16; 3]],
+    rows: std::ops::Range<usize>,
 ) {
     let [left, bottom, right, top] = region.bounds;
     if left >= right || bottom >= top {
@@ -47,7 +50,8 @@ pub(super) fn draw(
     // have already been converted from atlas space to decoded row offsets.
     let scale_v = height * (v0 - v1) / (top - bottom);
     let alpha = (opacity.clamp(0.0, 1.0) * 255.0).round() as u32;
-    for &ids in triangles {
+    let points = &mesh.points;
+    for &ids in &mesh.triangles {
         let rest = ids.map(|i| points[i as usize]);
         if rest.iter().all(|p| p[0] < left)
             || rest.iter().all(|p| p[0] > right)
@@ -75,7 +79,7 @@ pub(super) fn draw(
         if a.y > b.y {
             std::mem::swap(&mut a, &mut b);
         }
-        for row in edge(a.y, H)..edge(c.y, H) {
+        for row in edge(a.y, H).max(rows.start)..edge(c.y, H).min(rows.end) {
             let y = row as f32 + 0.5;
             let mut l = a.at(c, y);
             let mut r = if y < b.y { a.at(b, y) } else { b.at(c, y) };
@@ -92,6 +96,7 @@ pub(super) fn draw(
             let dx = start as f32 + 0.5 - l.x;
             let mut u = l.u + dx * du;
             let mut v = l.v + dx * dv;
+            let row = row - rows.start;
             let line = &mut pixels[(row * W + start) * 4..(row * W + end) * 4];
             for dst in line.as_chunks_mut::<4>().0 {
                 if u >= u0 * width
@@ -123,4 +128,42 @@ pub(super) fn draw(
             }
         }
     }
+}
+
+#[test]
+fn clipped_bands_preserve_interpolation_and_blending() {
+    let atlas = Atlas {
+        width: 2,
+        height: 2,
+        pixels: vec![
+            120, 80, 10, 255, 120, 40, 60, 110, 10, 120, 60, 75, 60, 30, 190, 255,
+        ],
+    };
+    let mesh = Mesh {
+        points: vec![[0., 0.], [0., 1.], [1., 0.]],
+        triangles: vec![[0, 1, 2]],
+    };
+    let region = Region {
+        bounds: [0., 0., 1., 1.],
+        uv: [0., 1., 1., 0.],
+    };
+    let paint = |dest: &mut [u8], rows| {
+        draw(
+            &atlas,
+            dest,
+            region,
+            0.7,
+            &mesh,
+            &[[0.2, 0.3], [1.4, 8.8], [12.9, 0.6]],
+            rows,
+        )
+    };
+    let mut reference = vec![53; W * 4 * 9];
+    let mut bands = reference.clone();
+    paint(&mut reference, 0..9);
+    assert!(reference.iter().any(|v| *v != 53));
+    for (i, band) in bands.chunks_exact_mut(W * 4 * 3).enumerate() {
+        paint(band, i * 3..i * 3 + 3);
+    }
+    assert!(reference == bands);
 }

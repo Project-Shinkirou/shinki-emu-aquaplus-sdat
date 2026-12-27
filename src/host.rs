@@ -266,6 +266,7 @@ struct Published {
 }
 
 struct Shared {
+    wake: SyncSender<()>,
     services: Arc<ServiceContext>,
     requests: Requests,
     sink: HostAudioSink,
@@ -282,9 +283,10 @@ impl Shared {
     }
 
     fn run(
-        &self,
+        self: &Arc<Self>,
         mut game: Game,
         rx: Receiver<Command>,
+        wake: Receiver<()>,
         #[cfg(not(target_arch = "wasm32"))] host: Option<GpuSceneHost>,
         ready: SyncSender<()>,
     ) -> Result<()> {
@@ -313,19 +315,22 @@ impl Shared {
         let mut paused = false;
         let mut elapsed_ns = 0u64;
         let mut menu = game.menu();
-        // Four 512-frame blocks fit the clocked host queue. A larger
-        // synchronous write can stall both input and scene delivery.
-        const QUEUE_FRAMES: u64 = 2048;
-        let mut pcm = Vec::with_capacity(QUEUE_FRAMES as usize * 2);
-        let mut refill = Refill::default();
+        let mut sound = SoundWorker::default();
+        let mut inline_queue = AudioQueue::default();
         while !self.services.is_cancelled() {
             // Charge decoding, drawing and blocking audio writes to this tick.
             // If it overran, check input immediately without replaying missed ticks.
             let wait = Duration::from_millis(8).saturating_sub(previous.elapsed());
-            let command = match rx.recv_timeout(wait) {
+            // Device progress also wakes the loop. Coalescing these signals
+            // keeps them out of the input queue and lets a blocked writer
+            // wake a freshly drawn frame without another timer quantum.
+            let command = match rx.try_recv() {
                 Ok(command) => Some(command),
-                Err(RecvTimeoutError::Timeout) => None,
-                Err(RecvTimeoutError::Disconnected) => break,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => break,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {
+                    let _ = wake.recv_timeout(wait);
+                    rx.try_recv().ok()
+                }
             };
             if self.services.is_cancelled() {
                 break;
@@ -339,6 +344,7 @@ impl Shared {
                         paused = *value;
                         if paused {
                             game.clear_buttons();
+                            sound.stop()?;
                             self.sink.flush()?;
                         }
                         self.published.lock().unwrap().state = if paused {
@@ -363,8 +369,25 @@ impl Shared {
                 elapsed_ns = elapsed_ns.saturating_add(elapsed.as_nanos() as u64);
             }
             if game.discard_audio() {
+                sound.stop()?;
                 self.sink.discard_pending()?;
-                refill = Refill::default();
+                inline_queue = AudioQueue::default();
+            }
+            if !paused {
+                // A movie owns its decoder on this thread. Join the music
+                // writer before switching sources so writes cannot overlap.
+                let independent = match game.playback() {
+                    Some(playback) => sound.ensure_running(self, playback)?,
+                    None => {
+                        sound.stop()?;
+                        false
+                    }
+                };
+                if !independent
+                    && !inline_queue.fill(&self.sink, elapsed_ns, false, |pcm| game.audio(pcm))?
+                {
+                    return Ok(());
+                }
             }
             if menu != game.menu() {
                 menu = game.menu();
@@ -389,29 +412,125 @@ impl Shared {
                 let old = std::mem::replace(&mut self.published.lock().unwrap().view, view);
                 renderer.recycle(old);
             }
-            if paused {
-                continue;
-            }
-            // Refill from the device clock. Replaying elapsed wall time after
-            // a slow asset load adds an unbounded debt of blocking writes.
-            // Discarded samples never reach the playback watermark.
-            let queued = if let Some(p) = self.sink.progress_v2()? {
-                pending_frames(p.accepted_frames, p.played_frames, p.discarded_frames)
-            } else {
-                let p = self.sink.progress()?;
-                pending_frames(p.accepted_frames, p.played_frames, 0)
+        }
+        sound.stop()
+    }
+}
+
+#[derive(Default)]
+struct AudioQueue {
+    wrote: bool,
+    refill: Refill,
+    pcm: Vec<f32>,
+}
+
+impl AudioQueue {
+    fn fill(
+        &mut self,
+        sink: &HostAudioSink,
+        now: u64,
+        independent: bool,
+        mix: impl FnOnce(&mut [f32]),
+    ) -> Result<bool> {
+        let queued = if let Some(p) = sink.progress_v2()? {
+            pending_frames(p.accepted_frames, p.played_frames, p.discarded_frames)
+        } else {
+            let p = sink.progress()?;
+            pending_frames(p.accepted_frames, p.played_frames, 0)
+        };
+        // Independent audio can block on device backpressure. Keep one
+        // additional block in flight without increasing movie latency.
+        let target = if independent { 2560 } else { 2048 };
+        let frames = self.refill.frames(queued, target, now);
+        self.wrote = frames >= 480;
+        if frames >= 480 {
+            self.pcm.resize(frames as usize * 2, 0.0);
+            mix(&mut self.pcm);
+            let Some(recycled) = sink.write(std::mem::take(&mut self.pcm))? else {
+                return Ok(false);
             };
-            let frames = refill.frames(queued, QUEUE_FRAMES, elapsed_ns);
-            if frames >= 480 {
-                pcm.resize(frames as usize * 2, 0.0);
-                game.audio(&mut pcm);
-                let Some(recycled) = self.sink.write(pcm)? else {
-                    return Ok(());
-                };
-                pcm = recycled;
+            self.pcm = recycled;
+        }
+        Ok(true)
+    }
+}
+
+#[derive(Default)]
+struct SoundWorker {
+    active: Option<(SyncSender<()>, JoinHandle<Result<()>>)>,
+    inline: bool,
+}
+
+impl SoundWorker {
+    fn ensure_running(
+        &mut self,
+        owner: &Arc<Shared>,
+        playback: Arc<Mutex<crate::audio::Playback>>,
+    ) -> Result<bool> {
+        if self.inline {
+            return Ok(false);
+        }
+        if let Some((_, worker)) = &self.active {
+            if worker.is_finished() {
+                self.stop()?;
+                return Err(cancelled());
             }
+            return Ok(true);
+        }
+        let owner = owner.clone();
+        let (tx, rx) = sync_channel(1);
+        let worker = thread::Builder::new()
+            .name("sdat-audio".into())
+            .spawn(move || {
+                let mut queue = AudioQueue::default();
+                let clock = Instant::now();
+                while !owner.services.is_cancelled() {
+                    if !queue.fill(
+                        &owner.sink,
+                        clock.elapsed().as_nanos() as u64,
+                        true,
+                        |pcm| playback.lock().unwrap().render(pcm),
+                    )? {
+                        break;
+                    }
+                    if queue.wrote {
+                        let _ = owner.wake.try_send(());
+                    }
+                    if !matches!(
+                        rx.recv_timeout(if queue.wrote {
+                            Duration::ZERO
+                        } else {
+                            Duration::from_millis(3)
+                        }),
+                        Err(RecvTimeoutError::Timeout)
+                    ) {
+                        break;
+                    }
+                }
+                Ok(())
+            });
+        let Ok(worker) = worker else {
+            // A host may have a fixed thread budget. Continue mixing on
+            // the game thread with the same sink and playback watermark.
+            self.inline = true;
+            return Ok(false);
+        };
+        self.active = Some((tx, worker));
+        Ok(true)
+    }
+
+    fn stop(&mut self) -> Result<()> {
+        if let Some((tx, worker)) = self.active.take() {
+            drop(tx);
+            worker.join().map_err(|_| panicked())??;
         }
         Ok(())
+    }
+}
+
+impl Drop for SoundWorker {
+    fn drop(&mut self) {
+        let _ = self.stop();
     }
 }
 
@@ -424,6 +543,7 @@ struct Session {
 impl Session {
     fn start(
         shared: Arc<Shared>,
+        wake: Receiver<()>,
         game: Game,
         #[cfg(not(target_arch = "wasm32"))] host: Option<GpuSceneHost>,
     ) -> Result<Self> {
@@ -437,6 +557,7 @@ impl Session {
                     owner.run(
                         game,
                         rx,
+                        wake,
                         #[cfg(not(target_arch = "wasm32"))]
                         host,
                         ready,
@@ -484,11 +605,14 @@ impl Session {
                 .failure
                 .clone()
                 .unwrap_or_else(cancelled),
-        })
+        })?;
+        let _ = self.shared.wake.try_send(());
+        Ok(())
     }
 
     fn cancel(&self) {
         self.shared.services.cancel();
+        let _ = self.shared.wake.try_send(());
         let _ = self.shared.sink.cancel();
     }
 
@@ -568,7 +692,9 @@ unsafe extern "C" fn open(
         if services.is_cancelled() {
             return Err(cancelled());
         }
+        let (wake, notifications) = sync_channel(1);
         let shared = Arc::new(Shared {
+            wake,
             requests: Requests::default(),
             services,
             sink,
@@ -582,6 +708,7 @@ unsafe extern "C" fn open(
         });
         let session = Session::start(
             shared,
+            notifications,
             game,
             #[cfg(not(target_arch = "wasm32"))]
             host,

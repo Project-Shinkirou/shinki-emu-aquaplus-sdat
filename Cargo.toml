@@ -19,7 +19,7 @@ roukaku-media-core = { git = "https://github.com/Project-Shinkirou/RoukakuEngine
 roukaku-platform = { git = "https://github.com/Project-Shinkirou/RoukakuEngine", rev = "ff990a944414a4a518163dea42ac31315f1ade55", default-features = false }
 object = { version = "0.40", default-features = false, features = ["read_core", "pe"] }
 ogg = "0.9"
-opus-decoder = "0.1"
+opus-decoder = { path = "vendor/opus-decoder" }
 oxideav-aac = "0.2.0"
 oxideav-mpeg4video = "0.1.12"
 symphonia = { version = "0.6.1", default-features = false, features = ["isomp4"] }

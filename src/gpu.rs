@@ -149,6 +149,7 @@ pub(crate) struct Gpu {
     output: SceneOutput,
     logical: Extent,
     resident: Option<Resident>,
+    overlay: Option<(String, Extent)>,
     columns: Vec<usize>,
 }
 
@@ -169,6 +170,7 @@ impl Gpu {
             output,
             logical,
             resident: None,
+            overlay: None,
             columns: Vec::new(),
         }))
     }
@@ -266,15 +268,37 @@ impl Gpu {
             blend: BlendMode::Alpha,
         });
         let foreground = can_layer.then(|| bg.foreground(pixels, raster)).flatten();
+        // Resource IDs survive scene submissions. A resize needs a new ID:
+        // releasing and uploading the same ID in one frame is also invalid.
+        let mut overlay = None;
         if let Some((frame, destination)) = foreground {
-            commands.push(SceneCommand::UploadTexture {
-                resource_id: "sdat/overlay".into(),
-                frame,
-            });
+            let size = Extent {
+                width: frame.width,
+                height: frame.height,
+            };
+            let id = if let Some((id, _)) = self.overlay.as_ref().filter(|(_, old)| *old == size) {
+                commands.push(SceneCommand::UpdateTextureRegion {
+                    resource_id: id.clone(),
+                    x: 0,
+                    y: 0,
+                    width: size.width,
+                    height: size.height,
+                    rgba8: frame.rgba8,
+                });
+                id.clone()
+            } else {
+                let id = format!("sdat/overlay/{sequence}");
+                commands.push(SceneCommand::UploadTexture {
+                    resource_id: id.clone(),
+                    frame,
+                });
+                id
+            };
+            overlay = Some((id.clone(), size));
             commands.push(if sampled {
                 SceneCommand::SampledSprite {
                     id: "foreground".into(),
-                    texture_id: "sdat/overlay".into(),
+                    texture_id: id,
                     source: None,
                     destination,
                     opacity: 1.0,
@@ -285,12 +309,17 @@ impl Gpu {
             } else {
                 SceneCommand::Sprite {
                     id: "foreground".into(),
-                    texture_id: "sdat/overlay".into(),
+                    texture_id: id,
                     source: None,
                     destination,
                     opacity: 1.0,
                     blend: BlendMode::Alpha,
                 }
+            });
+        }
+        if let Some((id, _)) = self.overlay.as_ref().filter(|_| self.overlay != overlay) {
+            commands.push(SceneCommand::ReleaseResource {
+                resource_id: id.clone(),
             });
         }
         let frame = SceneFrame {
@@ -302,6 +331,7 @@ impl Gpu {
             commands,
         };
         self.output.submit(&frame, self.logical)?;
+        self.overlay = overlay;
         Ok(())
     }
 }
@@ -332,5 +362,34 @@ mod tests {
         assert_eq!(dest, RectI::new(0, H as i32 - 1, W as u32, 1));
         assert_eq!(&layer.rgba8.as_slice()[..4], &[0; 4]);
         assert_eq!(&layer.rgba8.as_slice()[W * 4 - 4..], &pixels[last..]);
+    }
+}
+
+#[cfg(all(test, not(target_arch = "wasm32")))]
+#[test]
+#[ignore = "requires a native wgpu adapter"]
+fn overlay_lifecycle() {
+    use crate::presentation::SIZE;
+    let output = SceneOutput::open(None, SceneRequirements::SpritesWithNativeRaster, || {
+        Ok(shinki_emu_sdk::native_wgpu_instance().unwrap())
+    })
+    .unwrap();
+    let mut gpu = Gpu {
+        output,
+        logical: SIZE,
+        resident: None,
+        overlay: None,
+        columns: Vec::new(),
+    };
+    let image = BackgroundImage::from(Image {
+        w: W,
+        h: H,
+        rgba: vec![255; W * H * 4],
+    });
+    for (i, rows) in [1, 1, 3, 0, 2, 2].into_iter().enumerate() {
+        let mut pixels = image.pixels().to_vec();
+        pixels[..rows * W * 4].fill(0);
+        gpu.present(i as u64 + 1, &pixels, image.background(0, 0), SIZE)
+            .unwrap_or_else(|e| panic!("frame {}: {e:?}", i + 1));
     }
 }

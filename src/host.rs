@@ -313,7 +313,7 @@ impl Shared {
         let mut paused = false;
         let mut elapsed_ns = 0u64;
         let mut menu = game.menu();
-        const QUEUE_FRAMES: u64 = 1920;
+        const QUEUE_FRAMES: u64 = 4800;
         let mut pcm = Vec::with_capacity(QUEUE_FRAMES as usize * 2);
         while let Some(tick) = pump.next_tick(|| self.services.is_cancelled()) {
             let input = match &tick.command {
@@ -377,10 +377,13 @@ impl Shared {
             }
             // Refill from the device clock. Replaying elapsed wall time after
             // a slow asset load adds an unbounded debt of blocking writes.
-            let progress = self.sink.progress()?;
-            let queued = progress
-                .accepted_frames
-                .saturating_sub(progress.played_frames);
+            // Discarded samples never reach the playback watermark.
+            let queued = if let Some(p) = self.sink.progress_v2()? {
+                pending_frames(p.accepted_frames, p.played_frames, p.discarded_frames)
+            } else {
+                let p = self.sink.progress()?;
+                pending_frames(p.accepted_frames, p.played_frames, 0)
+            };
             let frames = QUEUE_FRAMES.saturating_sub(queued);
             if frames >= 480 {
                 pcm.resize(frames as usize * 2, 0.0);
@@ -810,4 +813,15 @@ fn queued_input_retains_key_spans_after_host_reuses_storage() {
         assert_eq!(unsafe { queued.physical_key.text(128) }, Ok("Enter"));
         assert_eq!(unsafe { queued.logical_key.text(128) }, Ok("return"));
     }
+}
+
+fn pending_frames(accepted: u64, played: u64, discarded: u64) -> u64 {
+    accepted.saturating_sub(played).saturating_sub(discarded)
+}
+
+#[test]
+fn repeated_discards_do_not_block_refill() {
+    assert_eq!(pending_frames(9600, 1200, 8400), 0);
+    assert_eq!(pending_frames(10400, 1200, 8400), 800);
+    assert_eq!(pending_frames(1920, 480, 0), 1440);
 }

@@ -11,7 +11,7 @@ use shinki_emu_abi as abi;
 use shinki_emu_sdk::gpu_scene::GpuSceneHost;
 use shinki_emu_sdk::{
     host_audio::HostAudioSink,
-    native::{lease_cpu, pump::CommandPump, NativeFailure as Failure, ServiceContext},
+    native::{lease_cpu, NativeFailure as Failure, ServiceContext},
     runtime::{AudioSink, PcmFormat, PcmFormatSpec},
 };
 use std::{
@@ -23,11 +23,11 @@ use std::{
     ptr,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        mpsc::{sync_channel, Receiver, SyncSender, TrySendError},
+        mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TrySendError},
         Arc, Mutex,
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 const FORMAT: abi::Bytes = abi::Bytes::from_static(b"aquaplus-sdat");
@@ -309,14 +309,31 @@ impl Shared {
         let mut renderer = Renderer::new(&self.published.lock().unwrap().view, game.generation());
         ready.send(()).map_err(|_| cancelled())?;
         drop(ready);
-        let mut pump = CommandPump::new(rx, Duration::from_millis(10));
+        let mut previous = Instant::now();
         let mut paused = false;
         let mut elapsed_ns = 0u64;
         let mut menu = game.menu();
-        const QUEUE_FRAMES: u64 = 4800;
+        // Four 512-frame blocks fit the clocked host queue. A larger
+        // synchronous write can stall both input and scene delivery.
+        const QUEUE_FRAMES: u64 = 2048;
         let mut pcm = Vec::with_capacity(QUEUE_FRAMES as usize * 2);
-        while let Some(tick) = pump.next_tick(|| self.services.is_cancelled()) {
-            let input = match &tick.command {
+        let mut refill = Refill::default();
+        while !self.services.is_cancelled() {
+            // Charge decoding, drawing and blocking audio writes to this tick.
+            // If it overran, check input immediately without replaying missed ticks.
+            let wait = Duration::from_millis(8).saturating_sub(previous.elapsed());
+            let command = match rx.recv_timeout(wait) {
+                Ok(command) => Some(command),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => break,
+            };
+            if self.services.is_cancelled() {
+                break;
+            }
+            let now = Instant::now();
+            let elapsed = now.saturating_duration_since(previous);
+            previous = now;
+            let input = match &command {
                 Some(Command::Pause(value)) => {
                     if paused != *value {
                         paused = *value;
@@ -329,7 +346,7 @@ impl Shared {
                         } else {
                             abi::SESSION_RUNNING
                         };
-                        pump.reset_clock();
+                        previous = Instant::now();
                     }
                     continue;
                 }
@@ -342,12 +359,12 @@ impl Shared {
                 None => &[],
             };
             if !paused {
-                game.tick(Duration::from_nanos(tick.elapsed_ns), input)
-                    .map_err(io_failure)?;
-                elapsed_ns += tick.elapsed_ns;
+                game.tick(elapsed, input).map_err(io_failure)?;
+                elapsed_ns = elapsed_ns.saturating_add(elapsed.as_nanos() as u64);
             }
             if game.discard_audio() {
                 self.sink.discard_pending()?;
+                refill = Refill::default();
             }
             if menu != game.menu() {
                 menu = game.menu();
@@ -384,7 +401,7 @@ impl Shared {
                 let p = self.sink.progress()?;
                 pending_frames(p.accepted_frames, p.played_frames, 0)
             };
-            let frames = QUEUE_FRAMES.saturating_sub(queued);
+            let frames = refill.frames(queued, QUEUE_FRAMES, elapsed_ns);
             if frames >= 480 {
                 pcm.resize(frames as usize * 2, 0.0);
                 game.audio(&mut pcm);
@@ -824,4 +841,44 @@ fn repeated_discards_do_not_block_refill() {
     assert_eq!(pending_frames(9600, 1200, 8400), 0);
     assert_eq!(pending_frames(10400, 1200, 8400), 800);
     assert_eq!(pending_frames(1920, 480, 0), 1440);
+}
+
+#[derive(Default)]
+struct Refill {
+    extra: u64,
+    stalled: Option<(u64, u64)>,
+}
+
+impl Refill {
+    fn frames(&mut self, queued: u64, target: u64, now_ns: u64) -> u64 {
+        let mut due = (target + self.extra).saturating_sub(queued);
+        // The played watermark excludes hardware latency. If a full queue
+        // fails to advance, prime one more device block at a time.
+        if due < 480 {
+            match self.stalled {
+                Some((previous, since)) if previous == queued => {
+                    if now_ns.saturating_sub(since) >= 25_000_000 && self.extra < 8192 {
+                        self.extra += 512;
+                        due += 512;
+                        self.stalled = None;
+                    }
+                }
+                _ => self.stalled = Some((queued, now_ns)),
+            }
+        } else {
+            self.stalled = None;
+        }
+        due.min(target)
+    }
+}
+
+#[test]
+fn refill_limits_bursts_and_primes_delayed_devices() {
+    let mut refill = Refill::default();
+    assert_eq!(refill.frames(0, 2048, 0), 2048);
+    assert_eq!(refill.frames(2048, 2048, 10_000_000), 0);
+    assert_eq!(refill.frames(2048, 2048, 26_000_000), 0);
+    assert_eq!(refill.frames(2048, 2048, 35_000_000), 512);
+    assert_eq!(refill.frames(2560, 2048, 39_000_000), 0);
+    assert_eq!(refill.frames(0, 2048, 40_000_000), 2048);
 }

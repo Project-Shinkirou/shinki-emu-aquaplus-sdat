@@ -11,3 +11,8 @@ low blocks. The final per-band mask remains eight bits. Tests in celt/vq.rs
 and celt/bands.rs cover both steps.
 
 Run cargo test --manifest-path vendor/opus-decoder/Cargo.toml --lib from the producer root.
+
+The mixed-radix FFT in src/celt/kiss_fft.rs comes from
+[TadeuszWolfGang's Rusopus performance change](https://github.com/TadeuszWolfGang/Rusopus/commit/ecb22cf694314eb09384de32a9b9a68059b6ff54).
+The local MDCT uses that plan's flat forward transform. The mask fix above
+remains in place. The FFT tests compare all CELT sizes against a direct DFT.

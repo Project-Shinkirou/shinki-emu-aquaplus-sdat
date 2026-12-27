@@ -128,7 +128,7 @@ pub(crate) fn convert(
     }
     let width = raster.width as usize;
     let height = raster.height as usize;
-    if width != W && columns.len() != width {
+    if width != W && width != W / 2 && columns.len() != width {
         columns.clear();
         columns.extend((0..width).map(|x| (2 * x + 1) * W / (2 * width)));
     }
@@ -147,6 +147,17 @@ pub(crate) fn convert(
         let dest = &mut out[start..start + stride];
         if width == W {
             dest.copy_from_slice(row);
+        } else if width == W / 2 {
+            // At half width the nearest pixel centers are 1, 3, 5, ... .
+            // Fixed-size pairs avoid the column table and indirect gather.
+            for (pixel, pair) in dest
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(row.as_chunks::<8>().0)
+            {
+                pixel.copy_from_slice(&pair[4..]);
+            }
         } else {
             let (src, _) = row.as_chunks::<4>();
             let (dst, _) = dest.as_chunks_mut::<4>();
@@ -247,6 +258,22 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn half_width_matches_pixel_centers_after_resize() {
+        let src: Vec<_> = (0..W * H).flat_map(|i| (i as u32).to_le_bytes()).collect();
+        let mut columns = vec![];
+        let mut out = vec![];
+        for (width, height) in [(711, 395), (960, 540), (960, 1081), (711, 395)] {
+            convert(&src, abi::Extent { width, height }, &mut columns, &mut out);
+            let (w, h) = (width as usize, height as usize);
+            for (i, pixel) in out.as_chunks::<4>().0.iter().enumerate() {
+                let x = (2 * (i % w) + 1) * W / (2 * w);
+                let y = (2 * (i / w) + 1) * H / (2 * h);
+                assert_eq!(u32::from_le_bytes(*pixel) as usize, y * W + x);
+            }
+        }
+    }
 
     #[test]
     fn deferred_resize_publishes_latest_extent_without_a_game_tick() {

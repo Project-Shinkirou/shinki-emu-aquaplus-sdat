@@ -134,9 +134,10 @@ impl Background<'_> {
                 .zip(src.as_chunks::<4>().0)
                 .zip(base.as_chunks::<4>().0)
             {
-                if src != bg {
-                    *dst = [src[0], src[1], src[2], 255];
-                }
+                // A full-word select lets the compiler compare adjacent RGBA
+                // pixels in parallel, including differences in source alpha.
+                let coverage = 0u32.wrapping_sub(u32::from(src != bg));
+                *dst = ((u32::from_le_bytes(*src) | 0xff00_0000) & coverage).to_le_bytes();
             }
         }
         rgba
@@ -194,11 +195,19 @@ impl Overlay {
             y.start = y.start.min(i);
             y.end = i + 1;
             // 16-pixel blocks keep the common unchanged runs vectorizable.
+            // Earlier rows already cover the interior. Only inspect blocks
+            // which can expand the accumulated damage rectangle.
             let blocks = || old.as_chunks::<64>().0.iter().zip(new.as_chunks::<64>().0);
-            let left = blocks().position(|(a, b)| a != b).unwrap() * 16;
-            let right = W - blocks().rev().position(|(a, b)| a != b).unwrap() * 16;
-            x.start = x.start.min(left);
-            x.end = x.end.max(right);
+            if let Some(left) = blocks().take(x.start / 16).position(|(a, b)| a != b) {
+                x.start = left * 16;
+            }
+            if let Some(right) = blocks()
+                .rev()
+                .take((W - x.end) / 16)
+                .position(|(a, b)| a != b)
+            {
+                x.end = W - right * 16;
+            }
         }
         if !y.is_empty() {
             // The retained renderer bounds outstanding patches by the base
@@ -427,6 +436,23 @@ impl Gpu {
 mod tests {
     use super::*;
     use crate::presentation::SIZE;
+
+    #[test]
+    fn mask_preserves_rgb_and_forces_changed_alpha() {
+        let image = BackgroundImage::from(Image {
+            w: W,
+            h: H,
+            rgba: vec![255; W * H * 4],
+        });
+        let bg = image.background(0, 0).unwrap();
+        let mut pixels = image.pixels().to_vec();
+        pixels[4..8].copy_from_slice(&[255, 255, 255, 0]);
+        pixels[8..12].copy_from_slice(&[32, 79, 18, 7]);
+        assert_eq!(
+            bg.mask(&pixels, 0..4, 0..1),
+            [0, 0, 0, 0, 255, 255, 255, 255, 32, 79, 18, 255, 0, 0, 0, 0]
+        );
+    }
 
     #[test]
     fn overlay_updates_restore_background_and_follow_skipped_frames() {

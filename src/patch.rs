@@ -117,6 +117,18 @@ fn visit(script: &str, code: &[u8], mut emit: impl FnMut(Line<'_>) -> Result<()>
     Ok(())
 }
 
+/// A read-only transcript for the browser. Reuse the patch parser so choices
+/// and dialogue have exactly the same instruction boundaries as translation.
+pub(crate) fn transcript(code: &[u8]) -> std::io::Result<Vec<u8>> {
+    let mut text = Output::default();
+    visit("", code, |line| {
+        text.append(line.text.as_bytes())?;
+        text.append(b"\n")
+    })
+    .map_err(|_| crate::invalid())?;
+    Ok(text.0)
+}
+
 #[derive(Default)]
 struct Output(Vec<u8>);
 
@@ -301,6 +313,7 @@ mod tests {
 
     #[test]
     fn replacement_retains_metadata_other_operands_and_flag_data() {
+        assert_eq!(transcript(&[MESSAGE, CHOICE].concat()).unwrap(), b"old\n`yes`\n");
         let start = b"\x11\x01\x08\x04\0\0\0\x05\0\x06asset\0";
         let input = fixture(&[MESSAGE, CHOICE, start, &[18, 0]].concat());
         let lines = run(b"script.extract", &input, r#"{"script":"A.mes.bin"}"#).unwrap();

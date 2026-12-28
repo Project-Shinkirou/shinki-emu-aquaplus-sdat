@@ -210,6 +210,24 @@ struct Track {
     restart_frame: u64,
 }
 
+/// Decode once with the same pre-skip, end granule and gain as playback.
+pub(crate) fn export_wav(bytes: Vec<u8>) -> io::Result<Vec<u8>> {
+    let mut track = Track::open(bytes, false)?;
+    let mut samples = Vec::new();
+    while track.next < track.limit {
+        let range = track.next * track.channels..track.limit * track.channels;
+        if samples.len() + range.len() > 32 * 1024 * 1024 {
+            return Err(invalid());
+        }
+        samples.extend(track.pcm[range].iter().map(|&v| {
+            (f32::from(v) * track.gain * 32768.0).round() as i16
+        }));
+        track.next = track.limit;
+        track.refill()?;
+    }
+    shinki_emu_sdk::vfs::wav(48_000, track.channels as u16, &samples)
+}
+
 impl Track {
     fn open(bytes: Vec<u8>, looping: bool) -> io::Result<Self> {
         let mut packets = PacketReader::new(Cursor::new(bytes));

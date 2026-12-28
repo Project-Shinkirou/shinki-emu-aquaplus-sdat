@@ -25,14 +25,14 @@ oxideav-mpeg4video = "0.1.12"
 symphonia = { version = "0.6.1", default-features = false, features = ["isomp4"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-shinki-emu-abi = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "91fd68a72d7d2c2f30826a986572f6d21a23a401" }
-shinki-emu-sdk = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "91fd68a72d7d2c2f30826a986572f6d21a23a401", default-features = false, features = ["runtime", "video"] }
+shinki-emu-abi = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "df6b96652c9a7f23f2545df878a3d6420396ad05" }
+shinki-emu-sdk = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "df6b96652c9a7f23f2545df878a3d6420396ad05", default-features = false, features = ["runtime", "video", "vfs"] }
 
 [target.'cfg(target_os = "emscripten")'.dependencies]
-shinki-emu-sdk = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "91fd68a72d7d2c2f30826a986572f6d21a23a401", default-features = false, features = ["emscripten-pthreads"] }
+shinki-emu-sdk = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "df6b96652c9a7f23f2545df878a3d6420396ad05", default-features = false, features = ["emscripten-pthreads"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-shinki-emu-sdk = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "91fd68a72d7d2c2f30826a986572f6d21a23a401", default-features = false, features = ["gpu-render"] }
+shinki-emu-sdk = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "df6b96652c9a7f23f2545df878a3d6420396ad05", default-features = false, features = ["gpu-render"] }
 
 [build-dependencies]
-shinki-emu-build = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "91fd68a72d7d2c2f30826a986572f6d21a23a401" }
+shinki-emu-build = { git = "https://github.com/Project-Shinkirou/ShinkiEMU-CoreKit", rev = "df6b96652c9a7f23f2545df878a3d6420396ad05" }

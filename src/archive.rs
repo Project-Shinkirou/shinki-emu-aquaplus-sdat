@@ -1,3 +1,5 @@
+pub(crate) mod vfs;
+
 use crate::{invalid, Pack};
 use std::{
     collections::HashMap,
@@ -6,15 +8,21 @@ use std::{
     path::Path,
 };
 
-pub struct Archive {
-    file: File,
+pub struct Archive<F = File> {
+    file: F,
     entries: HashMap<Vec<u8>, (u64, usize)>,
 }
 
 impl Archive {
     pub fn open(path: &Path) -> Result<Self> {
-        let mut file = File::open(path)?;
+        let file = File::open(path)?;
         let len = file.metadata()?.len();
+        Self::from_reader(file, len)
+    }
+}
+
+impl<F: Read + Seek> Archive<F> {
+    fn from_reader(mut file: F, len: u64) -> Result<Self> {
         let mut index = Vec::new();
         for expected in [b"Filename            ", b"Pack                "] {
             let mut header = [0; 24];
@@ -50,10 +58,14 @@ impl Archive {
             .entries
             .get(key.as_bytes())
             .ok_or_else(|| std::io::Error::new(ErrorKind::NotFound, name.to_owned()))?;
-        self.file.seek(SeekFrom::Start(start))?;
         let mut data = vec![0; size];
-        self.file.read_exact(&mut data)?;
+        self.read_into(start, &mut data)?;
         Ok(data)
+    }
+
+    fn read_into(&mut self, start: u64, data: &mut [u8]) -> Result<()> {
+        self.file.seek(SeekFrom::Start(start))?;
+        self.file.read_exact(data)
     }
 }
 

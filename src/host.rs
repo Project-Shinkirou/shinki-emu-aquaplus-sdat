@@ -31,7 +31,7 @@ use std::{
 };
 
 const FORMAT: abi::Bytes = abi::Bytes::from_static(b"aquaplus-sdat");
-const NAME: abi::Bytes = abi::Bytes::from_static(b"shinki-emu-aquaplus-sdat");
+const NAME: abi::Bytes = abi::Bytes::from_static(b"Shinki AQUAPLUS SDAT");
 const VERSION: &str = match option_env!("SHINKI_EMU_PRODUCT_VERSION") {
     Some(version) => version,
     None => env!("CARGO_PKG_VERSION"),

@@ -1,7 +1,7 @@
 {
   "plugin_id": "shinki.emu.aquaplus-sdat",
   "display_name": "shinki-emu-aquaplus-sdat",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "license": "GPL-3.0-only",
   "licenses": ["LICENSE-GPL-3.0"],
   "abi_layout": "53484b4900040002",
